@@ -20,10 +20,12 @@ pub mod mini;
 pub mod node;
 pub mod plot;
 pub mod sugar;
+pub mod timeline;
 
 pub use node::{Pget, Pkey, Plensecs, Pmini, SchedGate, SchedPick, SchedSplit, builtins};
 pub use plot::Pplot;
 pub use sugar::PatternSugar;
+pub use timeline::Ptimeline;
 
 use gantz_core::vm::SteelModule;
 
@@ -40,9 +42,16 @@ pub const MODULE: SteelModule = SteelModule::new("gantz/pattern", include_str!("
 pub const SCHED_MODULE: SteelModule = SteelModule::new("gantz/sched", include_str!("sched.scm"));
 
 /// The Steel modules this domain needs: `gantz/rng`, `gantz/pattern`,
-/// `gantz/sched` and the layout fn of `pat.plot`, `gantz/pattern-plot`.
+/// `gantz/sched`, the layout fn of `pat.plot`, `gantz/pattern-plot`, and the
+/// state fn of `pat.timeline`, `gantz/pattern-timeline`.
 pub fn modules() -> &'static [SteelModule] {
-    const MODULES: &[SteelModule] = &[gantz_rng::MODULE, MODULE, SCHED_MODULE, plot::MODULE];
+    const MODULES: &[SteelModule] = &[
+        gantz_rng::MODULE,
+        MODULE,
+        SCHED_MODULE,
+        plot::MODULE,
+        timeline::MODULE,
+    ];
     MODULES
 }
 
