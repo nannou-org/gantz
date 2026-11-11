@@ -63,6 +63,7 @@ egui_extras = { version = "0.34", default-features = false }
 egui_graph = "0.18.0"
 egui_plot = "0.35"
 egui_tiles = "0.15"
+egui_timeline = "0.4.1"
 emath = { version = "0.34", features = ["serde"] }
 gantz_base = { version = "0.3.1", path = "crates/gantz_base" }
 gantz_ca = { version = "0.6.0", path = "crates/gantz_ca" }

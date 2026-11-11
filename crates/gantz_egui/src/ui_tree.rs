@@ -26,7 +26,9 @@
 //! is on, a write also queues a push evaluation at the bound node. `button`
 //! always pushes. Push evaluations name the compiled entry fn from the bound
 //! node's output count, so callers provide a resolver via
-//! [`UiTree::n_outputs`].
+//! [`UiTree::n_outputs`]. A `timeline` queues a pull evaluation at its bound
+//! node after a pan or a zoom, named from the node's input count through
+//! [`UiTree::n_inputs`].
 //!
 //! A `ref-gui` element embeds a referenced graph instance's own GUI. The
 //! walker resolves the chain of ref ids entered so far to the leaf graph's
@@ -50,6 +52,7 @@ use steel::{HashMap, SteelErr, SteelVal, Vector, gc::Gc};
 pub mod canvas;
 pub mod envelope;
 pub mod plot;
+pub mod timeline;
 
 /// The node state that a tree's bound controls read and write. See the
 /// module docs.
@@ -140,6 +143,7 @@ pub struct UiTree<'a> {
     root_id: egui::Id,
     instance_prefix: &'a [node::Id],
     n_outputs: Option<&'a dyn Fn(&[node::Id]) -> Option<usize>>,
+    n_inputs: Option<&'a dyn Fn(&[node::Id]) -> Option<usize>>,
     ref_gui: Option<&'a dyn Fn(&[node::Id]) -> Option<node::Id>>,
     fields: Option<&'a Datum>,
     owned: bool,
@@ -170,6 +174,7 @@ struct Walk<'a> {
     /// origin. The chain is what the resolver folds over the registry.
     ref_chain: Vec<node::Id>,
     n_outputs: Option<&'a dyn Fn(&[node::Id]) -> Option<usize>>,
+    n_inputs: Option<&'a dyn Fn(&[node::Id]) -> Option<usize>>,
     ref_gui: Option<&'a dyn Fn(&[node::Id]) -> Option<node::Id>>,
     fields: Option<&'a Datum>,
     /// Whether an owner takes the `on` edits and the imports of the tree.
@@ -184,6 +189,7 @@ impl<'a> UiTree<'a> {
             root_id,
             instance_prefix: &[],
             n_outputs: None,
+            n_inputs: None,
             ref_gui: None,
             fields: None,
             owned: false,
@@ -226,6 +232,15 @@ impl<'a> UiTree<'a> {
         self
     }
 
+    /// The input count of the node at the given resolved path. Pull
+    /// evaluations need it, as push evaluations need
+    /// [`n_outputs`](Self::n_outputs). Without a resolver, or when it returns
+    /// `None`, pulls are skipped with a warning.
+    pub fn n_inputs(mut self, f: &'a dyn Fn(&[node::Id]) -> Option<usize>) -> Self {
+        self.n_inputs = Some(f);
+        self
+    }
+
     /// Resolve an embedded reference GUI (`ref-gui`) to its body marker.
     ///
     /// The argument is the chain of ref ids entered so far, render root
@@ -252,6 +267,7 @@ impl<'a> UiTree<'a> {
             scopes: Vec::new(),
             ref_chain: Vec::new(),
             n_outputs: self.n_outputs,
+            n_inputs: self.n_inputs,
             ref_gui: self.ref_gui,
             fields: self.fields,
             owned: self.owned || self.fields.is_some(),
@@ -409,6 +425,7 @@ impl Walk<'_> {
             }
             Element::Plot(plot) => self.plot(plot, id, ctx, ui),
             Element::Canvas(canvas) => self.canvas(canvas, id, ctx, ui),
+            Element::Timeline(timeline) => self.timeline(timeline, id, ctx, ui),
             Element::Envelope(e) => self.envelope(e, id, ui),
             Element::RefGui(ref_gui) => self.ref_gui_elem(ref_gui, id, ctx, ui),
             Element::Error(err) => {
@@ -1074,6 +1091,78 @@ impl Walk<'_> {
         self.merge(r);
     }
 
+    /// Render the tracks in bound state on one time axis. A pan or a zoom
+    /// writes the visible cycles to the view map of the bound state, and the
+    /// element asks the bound node for figures there. See
+    /// [`gantz_ui::Timeline`].
+    fn timeline(
+        &mut self,
+        t: &gantz_ui::Timeline,
+        id: egui::Id,
+        ctx: &mut dyn TreeState,
+        ui: &mut egui::Ui,
+    ) {
+        let Some(bind) = &t.bind else {
+            let r = unbound_chip(ui, "timeline");
+            self.merge(r);
+            return;
+        };
+        let path = self.resolve(bind);
+        let state = ctx.value_at(&path).ok().flatten();
+        let keyed = |keys: &Option<At>| match (keys, &state) {
+            (Some(at), Some(state)) => state_at(state, &at.0),
+            _ => None,
+        };
+        let tracks = match &t.at {
+            Some(_) => keyed(&t.at),
+            None => state.clone(),
+        };
+        let figs = match tracks {
+            Some(val) => gantz_ui::decode_figures(&gantz_ui::codec::steel::lower(&val)),
+            None => gantz_ui::Figures::default(),
+        };
+        let sync = keyed(&t.view)
+            .map(|view| timeline::Sync::read(&view))
+            .unwrap_or_default();
+        let fitted = || figs.panels.first().and_then(|panel| panel.x);
+        let view = sync.cycles.or_else(fitted).unwrap_or([0.0, 1.0]);
+        let params = timeline::Params {
+            beats: t.beats.unwrap_or(4),
+            compact: t.compact,
+        };
+        let size = egui::vec2(
+            t.w.unwrap_or_else(|| ui.available_width()),
+            t.h.unwrap_or_else(|| ui.available_height()),
+        );
+        let shown = timeline::timeline_body(&figs.panels, view, params, id, size, ui);
+        self.merge(shown.response);
+        let Some(At(keys)) = &t.view else {
+            return;
+        };
+        let ask = timeline::ask(&sync, shown.view.unwrap_or(view), id, ui);
+        let want = match ask {
+            Some(timeline::Ask::Want(want)) => Some(want),
+            _ => None,
+        };
+        // The view map with each of the entries `cycles` and `want` that
+        // changed, within the rest of the state.
+        let entries = [("cycles", shown.view), ("want", want)];
+        let next = entries.into_iter().fold(None, |next, (name, cycles)| {
+            let Some([start, end]) = cycles else {
+                return next;
+            };
+            let at: Vec<String> = keys.iter().cloned().chain([name.to_string()]).collect();
+            let cycles = SteelVal::ListV(vec![SteelVal::NumV(start), SteelVal::NumV(end)].into());
+            Some(with_state_at(next.as_ref().or(state.as_ref()), &at, cycles))
+        });
+        if let Some(next) = next {
+            self.emit_set(ctx, &path, next, false);
+        }
+        if ask == Some(timeline::Ask::Pull) && t.pull {
+            self.emit_pull(&path);
+        }
+    }
+
     /// Render an embedded reference GUI. Resolve the accumulated ref chain
     /// to the leaf graph's body marker. Read and decode the marker's stored
     /// tree. Render it inside a group frame under an implicit scope.
@@ -1152,6 +1241,21 @@ impl Walk<'_> {
             return;
         };
         let ep = gantz_core::compile::entrypoint::push(path.to_vec(), n);
+        self.resp
+            .payloads
+            .push(DynResponse::new(crate::EvalEntry(ep)));
+    }
+
+    /// Queue a pull evaluation for the node at `path`.
+    fn emit_pull(&mut self, path: &[node::Id]) {
+        let n_inputs = self.n_inputs.and_then(|f| f(path));
+        let Some(n) = n_inputs.and_then(|n| u8::try_from(n).ok()) else {
+            log::warn!(
+                "cannot resolve the input count of the node at {path:?}, skipping pull eval"
+            );
+            return;
+        };
+        let ep = gantz_core::compile::entrypoint::pull(path.to_vec(), n);
         self.resp
             .payloads
             .push(DynResponse::new(crate::EvalEntry(ep)));
@@ -1401,6 +1505,7 @@ pub(crate) fn fills(e: &Element) -> bool {
     match e {
         Element::Plot(p) => p.w.is_none() || p.h.is_none(),
         Element::Canvas(c) => c.w.is_none() || c.h.is_none(),
+        Element::Timeline(t) => t.w.is_none() || t.h.is_none(),
         e => e.children().iter().any(fills),
     }
 }
@@ -1508,6 +1613,15 @@ fn map_key(map: &HashMap<SteelVal, SteelVal>, name: &str) -> SteelVal {
     match !map.contains_key(&symbol) && map.contains_key(&string) {
         true => string,
         false => symbol,
+    }
+}
+
+/// The cycles `(start end)` of the view in the state of a timeline.
+fn cycles_of(val: &SteelVal) -> Option<[f64; 2]> {
+    let (_, items) = seq_elems(val)?;
+    match items.as_slice() {
+        [start, end] => Some([plot::steel_num(start)?, plot::steel_num(end)?]),
+        _ => None,
     }
 }
 

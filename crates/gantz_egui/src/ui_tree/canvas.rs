@@ -33,14 +33,16 @@ pub(crate) fn canvas_body(
     let empty = Panel::default();
     stacked(figs.panels.len(), size, ui, |i, sub_size, ui| {
         let panel = figs.panels.get(i).unwrap_or(&empty);
-        panel_body(frame, panel, id.with(i), sub_size, ui)
+        panel_body(frame, panel, None, id.with(i), sub_size, ui)
     })
 }
 
-/// Draw one panel filling `size`.
-fn panel_body(
+/// Draw one panel filling `size`. With `x`, the panel shows exactly that x
+/// range and leaves its title out, as a track of a timeline does.
+pub(crate) fn panel_body(
     frame: PlotFrame,
     panel: &Panel,
+    x: Option<[f64; 2]>,
     id: egui::Id,
     size: egui::Vec2,
     ui: &mut egui::Ui,
@@ -52,11 +54,14 @@ fn panel_body(
     };
     let fit = |vals: Vec<f64>| y_bounds(vals, false, None, None);
     let figs = &panel.figures;
-    let (xlo, xhi) = match panel.x {
+    let (xlo, xhi) = match x.or(panel.x) {
         Some([lo, hi]) => (lo, hi.max(lo + f64::EPSILON)),
         None => fit(figs.iter().flat_map(Figure::xs).collect()),
     };
-    let xpad = edge_pad(xlo, xhi, size.x, panel.pad);
+    let xpad = match x {
+        Some(_) => 0.0,
+        None => edge_pad(xlo, xhi, size.x, panel.pad),
+    };
     // A fitted y edge keeps the pad beyond the figures. A fixed edge stays
     // exact.
     let (flo, fhi) = fit(figs.iter().flat_map(Figure::ys).collect());
@@ -135,7 +140,7 @@ fn panel_body(
             color(r.color),
         );
     }
-    if let Some(title) = &panel.title {
+    if let (Some(title), None) = (&panel.title, x) {
         ui.painter().with_clip_rect(clip).text(
             clip.left_top() + egui::vec2(INSET, INSET),
             egui::Align2::LEFT_TOP,

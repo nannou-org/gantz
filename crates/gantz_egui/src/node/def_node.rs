@@ -306,7 +306,7 @@ impl NodeUi for DefNode {
         let mut tree = UiTreeResponse::default();
         let fields = self.fields.clone();
         let mut content = |ui: &mut egui::Ui| {
-            tree = show(id, body, &fields, desc.meta.outputs, &mut ctx, ui);
+            tree = show(id, body, &fields, &desc.meta, &mut ctx, ui);
             tree.inner.clone().unwrap_or_else(|| ui.response())
         };
         let framed = match &desc.view.resize {
@@ -345,7 +345,7 @@ impl NodeUi for DefNode {
                 });
                 cols.col(|ui| {
                     let id = ui.id().with(("def-row", ix));
-                    trees.push(show(id, &row.ui, &self.fields, desc.meta.outputs, ctx, ui));
+                    trees.push(show(id, &row.ui, &self.fields, &desc.meta, ctx, ui));
                 });
             });
         }
@@ -362,7 +362,7 @@ impl NodeUi for DefNode {
             return InspectorUiResponse::default();
         };
         let id = ui.id().with("def-inspector");
-        let tree = show(id, inspector, &self.fields, desc.meta.outputs, &mut ctx, ui);
+        let tree = show(id, inspector, &self.fields, &desc.meta, &mut ctx, ui);
         let inner = tree.inner.clone();
         let (changed, payloads) = apply(self, &mut ctx, vec![tree]);
         let mut resp = InspectorUiResponse::default();
@@ -374,11 +374,11 @@ impl NodeUi for DefNode {
 
     fn view_ui(&mut self, mut ctx: NodeCtx, ui: &mut egui::Ui) -> NodeViewResponse {
         let desc = self.desc.clone();
-        let Some(body) = &desc.view.body else {
+        let Some(body) = desc.view.pane.as_ref().or(desc.view.body.as_ref()) else {
             return crate::default_view_ui(&ctx, ui);
         };
         let id = ui.id().with("def-pane");
-        let tree = show(id, body, &self.fields, desc.meta.outputs, &mut ctx, ui);
+        let tree = show(id, body, &self.fields, &desc.meta, &mut ctx, ui);
         let inner = tree.inner.clone();
         let (changed, payloads) = apply(self, &mut ctx, vec![tree]);
         let mut resp = NodeViewResponse::default();
@@ -516,15 +516,17 @@ fn show(
     id: egui::Id,
     tree: &gantz_ui::Element,
     fields: &Datum,
-    outputs: usize,
+    meta: &Meta,
     ctx: &mut NodeCtx,
     ui: &mut egui::Ui,
 ) -> UiTreeResponse {
     let path: Vec<node::Id> = ctx.path().to_vec();
-    let n_outputs = |_: &[node::Id]| Some(outputs);
+    let n_outputs = |_: &[node::Id]| Some(meta.outputs);
+    let n_inputs = |_: &[node::Id]| Some(meta.inputs);
     UiTree::new(id)
         .instance_prefix(&path)
         .n_outputs(&n_outputs)
+        .n_inputs(&n_inputs)
         .fields(fields)
         .show(tree, ctx, ui)
 }
