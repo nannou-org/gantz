@@ -66,12 +66,12 @@ pub fn with_old_names(
 ) -> BTreeMap<String, GraphAddr> {
     let old_names: Vec<(String, GraphAddr)> = seed
         .iter()
-        .filter_map(|(seeded, ga)| {
+        .flat_map(|(seeded, ga)| {
             let seeded = name(seeded);
-            let old = renames
-                .iter()
-                .find_map(|(old, new)| seeded.replace_prefix(new, old))?;
-            Some((old.to_string(), *ga))
+            renames.iter().filter_map(move |(old, new)| {
+                let old = seeded.replace_prefix(new, old)?;
+                Some((old.to_string(), *ga))
+            })
         })
         .collect();
     for (old, ga) in old_names {
@@ -184,14 +184,17 @@ mod tests {
         ]);
         let renames = [
             (name("uirow"), name("ui.row")),
+            (name("row"), name("ui.row")),
             (name("uicol"), name("ui.col")),
         ];
         let seed = with_old_names(seed, &renames);
         let get = |n: &str| seed.get(n).copied();
         assert_eq!(get("uirow"), Some(ga(1)));
         assert_eq!(get("uirow:1"), Some(ga(2)));
+        assert_eq!(get("row"), Some(ga(1)));
+        assert_eq!(get("row:1"), Some(ga(2)));
         assert_eq!(get("uicol"), Some(ga(4)));
-        assert_eq!(seed.len(), 6);
+        assert_eq!(seed.len(), 8);
     }
 
     /// Only the names under a base name that the base does not define are

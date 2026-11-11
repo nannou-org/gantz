@@ -369,3 +369,66 @@ fn delivery() {
                            (list (list 0 1 1.0)))",
     );
 }
+
+/// Steel helpers that pin a step of the clock map. A pinned step is
+/// `(span secs cps (cycle secs cps time))`.
+const CLOCK: &str = r#"
+(define (pin-clock m)
+  (list (pin-num (hash-ref m 'cycle))
+        (hash-ref m 'secs)
+        (hash-ref m 'cps)
+        (hash-ref m 'time)))
+(define (pin-step r)
+  (list (pin-span (car r)) (list-ref r 1) (list-ref r 3) (pin-clock (list-ref r 4))))
+(define first (pat/clock-step (hash 'cycle 0) 10.0 0.5 1))
+(define ticked (list-ref first 4))
+"#;
+
+#[test]
+fn clock_steps() {
+    let mut vm = new_play_engine();
+    vm.run(CLOCK.to_string()).expect("clock preamble");
+    let rows: &[(&str, &str, &str)] = &[
+        // A clock that was placed and has not run starts at its cycle on
+        // the eval time, as `pat/window` starts a clock with no state.
+        (
+            "a_placed_clock_starts_on_the_eval_time",
+            "(((0 1) (1 2)) 10.0 1.0 ((1 2) 10.5 1.0 10.0))",
+            "(pin-step first)",
+        ),
+        (
+            "a_state_that_is_no_map_starts_at_cycle_zero",
+            "(((0 1) (1 2)) 10.0 1.0 ((1 2) 10.5 1.0 10.0))",
+            "(pin-step (pat/clock-step '() 10.0 0.5 1))",
+        ),
+        // The next step continues from the map of the last.
+        (
+            "a_step_continues_from_the_map",
+            "(((1 2) (1 1)) 10.5 1.0 ((1 1) 11.0 1.0 10.5))",
+            "(pin-step (pat/clock-step ticked 10.5 0.5 1))",
+        ),
+        // A seek writes the cycle alone. The next span starts there, at
+        // the seconds that the clock had reached. A float snaps to the grid.
+        (
+            "a_seek_moves_the_next_span",
+            "(((17 4) (19 4)) 10.5 1.0 ((19 4) 11.0 1.0 10.5))",
+            "(pin-step (pat/clock-step (hash-insert ticked 'cycle 4.25) 10.5 0.5 1))",
+        ),
+        // A partial eval holds the clock, and its map stays as it is.
+        (
+            "a_partial_eval_holds",
+            "(((1 2) (1 2)) 10.5 1.0 ((1 2) 10.5 1.0 10.0))",
+            "(pin-step (pat/clock-step ticked '() '() 1))",
+        ),
+        // A placed clock holds at its cycle, and stays placed.
+        (
+            "a_placed_clock_holds_at_its_cycle",
+            "(((3 1) (3 1)) #f)",
+            "(let ((r (pat/clock-step (hash 'cycle 3) '() '() 1)))
+               (list (pin-span (car r)) (hash-contains? (list-ref r 4) 'secs)))",
+        ),
+    ];
+    for (case, expected, expr) in rows {
+        assert_pinned(&mut vm, case, expected, expr);
+    }
+}

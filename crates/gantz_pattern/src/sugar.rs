@@ -8,7 +8,9 @@
 
 use crate::plot as pplot;
 use crate::timeline as ptimeline;
-use crate::{Pget, Pkey, Plensecs, Pmini, Pplot, Ptimeline, SchedGate, SchedPick, SchedSplit};
+use crate::{
+    Pget, Pkey, Plensecs, Pmini, Pplot, Ptimeline, Pwindow, SchedGate, SchedPick, SchedSplit,
+};
 use gantz_format::{Datum, FormatError, Sugar, SugarArgs, node_datum};
 use gantz_nodedef::NodeDef;
 
@@ -36,6 +38,9 @@ pub const GATE: &str = "sched.gate";
 
 /// The [`SchedSplit`] keyword, also its builtin name.
 pub const SPLIT: &str = "sched.split";
+
+/// The [`Pwindow`] keyword, also its builtin name.
+pub const WINDOW: &str = "pat.window";
 
 /// The nodes with a key and no other field, as their keywords and tags.
 const KEYED: &[(&str, &str)] = &[
@@ -68,6 +73,7 @@ impl Sugar for PatternSugar {
                 };
                 Ok(Some(split_datum(args.str_at(0), n)))
             }
+            WINDOW => Ok(Some(node_datum(Pwindow::TAG, vec![]))),
             pplot::KEYWORD | pplot::OLD_KEYWORD => pplot::read_spec(args).map(Some),
             ptimeline::KEYWORD => ptimeline::read_spec(args).map(Some),
             head => Ok(keyed_tag(head).map(|tag| key_datum(tag, args.str_at(0)))),
@@ -81,6 +87,7 @@ impl Sugar for PatternSugar {
                 vec![("src", Datum::Str(String::new()))],
             )),
             SPLIT => Some(split_datum(None, SPLIT_DEFAULT)),
+            WINDOW => Some(node_datum(Pwindow::TAG, vec![])),
             pplot::KEYWORD | pplot::OLD_KEYWORD => pplot::read_bare(),
             ptimeline::KEYWORD => ptimeline::read_bare(),
             keyword => keyed_tag(keyword).map(|tag| key_datum(tag, None)),
@@ -106,6 +113,9 @@ impl Sugar for PatternSugar {
         if tag == Ptimeline::TAG {
             return ptimeline::write_spec(node);
         }
+        if tag == Pwindow::TAG {
+            return Some(WINDOW.to_string());
+        }
         None
     }
 
@@ -124,6 +134,9 @@ impl Sugar for PatternSugar {
         }
         if tag == Ptimeline::TAG {
             return Some(ptimeline::KEYWORD);
+        }
+        if tag == Pwindow::TAG {
+            return Some(WINDOW);
         }
         None
     }

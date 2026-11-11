@@ -74,6 +74,7 @@
          pat/event-onset?
          pat/event-phase
          pat/window
+         pat/clock-step
          pat/events->secs
          pat/at
          pat/nudge
@@ -1024,6 +1025,49 @@
       (let ((c (car st)))
         (list (cons c c) (list-ref st 1) '() (list-ref st 2) st))
       (list (cons 0 0) (if (number? t) t 0.0) '() 1.0 st)))
+
+;; Advance the clock of a `pat.window` node. This is [`pat/window`] over a
+;; clock state that is a map, as a view such as a timeline reads and writes
+;; it.
+;;
+;; The map `m` has the playhead in cycles as `cycle`, the seconds at which
+;; the playhead plays as `secs`, the last cps as `cps` and the eval time of
+;; the last tick as `time`. A write of `cycle` alone is a seek: the next
+;; span starts at the new cycle, at the seconds that the clock had reached.
+;; A `cycle` that is not exact snaps to the pattern grid. A map with a
+;; `cycle` and no `secs`, `cps` or `time` is a clock that was placed and has
+;; not run. It starts at that cycle on the eval time.
+;;
+;; Returns `(list span secs segs start-cps m)` as [`pat/window`] does, with
+;; the new map last. A partial eval with no numeric time returns `m` as it
+;; is, and its span is empty at the playhead.
+(define (pat/clock-step m t dt cps)
+  (let ((r (pat/window (pat//clock-list m t) t dt cps)))
+    (let ((st (list-ref r 4)))
+      (list (car r)
+            (list-ref r 1)
+            (list-ref r 2)
+            (list-ref r 3)
+            (if (if (number? t) (pair? st) #f)
+                (hash 'cycle (car st)
+                      'secs (list-ref st 1)
+                      'cps (list-ref st 2)
+                      'time (list-ref st 3))
+                m)))))
+
+;; The clock map `m` as the state list of [`pat/window`], or void when it
+;; has no `cycle`. See [`pat/clock-step`].
+(define (pat//clock-list m t)
+  (let ((c (if (hash? m) (hash-try-get m 'cycle) #f)))
+    (if (number? c)
+        (let ((c (pat/rationalize c))
+              (te (hash-try-get m 'secs))
+              (r (hash-try-get m 'cps))
+              (last-t (hash-try-get m 'time)))
+          (if (if (number? te) (if (number? r) (number? last-t) #f) #f)
+              (list c te r last-t)
+              (if (number? t) (list c t 1.0 t) (list c 0.0 1.0 0.0))))
+        void)))
 
 ;; The seconds at which cycle point `x` plays. `segs` are the abutting
 ;; segments of a window and `te` the seconds of their start.
