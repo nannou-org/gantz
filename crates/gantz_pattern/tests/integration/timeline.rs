@@ -10,8 +10,8 @@ const SETUP: &str = r#"
 (define p (pat/fastcat (list (pat/pure (hash 'a 1)) (pat/pure (hash 'a 2 'b 'x)))))
 (define (view st) (hash-ref st 'view))
 (define asked (hash 'view (hash 'cycles (list 0.0 1.0) 'want (list 0.0 2.0))))
-(define served (pat/timeline-update asked p 8 conf))
-(define again (pat/timeline-update served p 8 conf))
+(define served (pat/timeline-update asked p 8 conf (quote ()) #f))
+(define again (pat/timeline-update served p 8 conf (quote ()) #f))
 "#;
 
 #[test]
@@ -51,27 +51,38 @@ fn timeline_update() {
         (
             "stale_state_stays",
             "#t",
-            "(hash-ref (view (pat/timeline-update again p 8 conf)) 'stale)",
+            "(hash-ref (view (pat/timeline-update again p 8 conf (quote ()) #f)) 'stale)",
         ),
         // A state that is not a map, or an ask that is not two forward
         // cycles, is not served.
         (
             "no_state_marks_stale",
             "#t",
-            "(hash-ref (view (pat/timeline-update '() p 8 conf)) 'stale)",
+            "(hash-ref (view (pat/timeline-update '() p 8 conf (quote ()) #f)) 'stale)",
         ),
         (
             "a_backwards_ask_is_not_served",
             "(#t #f)",
             "(let ((st (pat/timeline-update
-                        (hash 'view (hash 'want (list 2.0 1.0))) p 8 conf)))
+                        (hash 'view (hash 'want (list 2.0 1.0))) p 8 conf (quote ()) #f)))
                (list (hash-ref (view st) 'stale) (hash-contains? st 'figures)))",
+        ),
+        // A path on the playhead input is stored from the root graph. An
+        // evaluation that brings no path keeps it, whether the input has a
+        // connection or not.
+        (
+            "a_bind_sets_the_playhead_path",
+            "((3 7) (3 7) (3 7))",
+            "(let ((bound (pat/timeline-update served p 8 conf '(3) '(7))))
+               (list (hash-ref (view bound) 'playhead)
+                     (hash-ref (view (pat/timeline-update bound p 8 conf '(3) '())) 'playhead)
+                     (hash-ref (view (pat/timeline-update bound p 8 conf '(3) #f)) 'playhead)))",
         ),
         // A non-pattern input serves an ask with no tracks.
         (
             "a_non_pattern_gives_no_tracks",
             "(0 (0.0 2.0))",
-            "(let ((st (pat/timeline-update asked 5 8 conf)))
+            "(let ((st (pat/timeline-update asked 5 8 conf (quote ()) #f)))
                (list (length (hash-ref st 'figures)) (hash-ref (view st) 'queried)))",
         ),
     ];

@@ -225,7 +225,7 @@ fn gui_marker_registry_lookups() {
     assert!(reg.node_at(&parent, &[0, 9]).is_none());
     assert_eq!(
         gantz_egui::reg::n_inputs_at(&reg, &parent, &[0, 3]),
-        Some(1)
+        Some(2)
     );
     assert_eq!(
         gantz_egui::reg::n_outputs_at(&reg, &parent, &[0, 0]),

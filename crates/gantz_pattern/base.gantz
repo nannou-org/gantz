@@ -291,7 +291,9 @@
   (~out14 ~out)
   (pat.timeline15 (pat.timeline #:width 240 #:height 60))
   (comment16 (comment "# timeline\na pattern of maps plays a sine, and shows as one track per key." 300 51))
-  (comment17 (comment "right click the node and open its view for the timeline with a ruler. scroll sideways to pan it. hold ctrl and scroll to zoom." 240 68))
+  (comment17 (comment "right click the node and open its view for the timeline with a ruler. scroll sideways to pan it. hold ctrl and scroll to zoom. click or drag on the ruler to move the playhead." 240 85))
+  (bind18 (bind 7))
+  (comment19 (comment "the clock that has the playhead" 150 34))
   (-> tick-bang0 number1)
   (-> tick-bang0 pat.mini2)
   (-> tick-bang0 pat.mini4)
@@ -312,7 +314,8 @@
   (-> sched.pick10 ~sinosc12)
   (-> ~sinosc12 ~mul13)
   (-> sched.pick11 (~mul13 1))
-  (-> ~mul13 ~out14))
+  (-> ~mul13 ~out14)
+  (-> bind18 (pat.timeline15 1)))
 
 (graph demo.pat.voices
   (tick-bang0 (tick-bang #:rate 60))
@@ -989,7 +992,7 @@
   (demo.pat.targets:canvas "Draws the figures that `demo.pat.targets` gives on a canvas, in its node.")
   (demo.pat.targets:screen "Turns an event of `demo.pat.targets` into a bar for the canvas.")
   (demo.pat.targets:sound "Turns the keys of an event value of `demo.pat.targets` into the keys of the sound.")
-  (demo.pat.timeline "A pattern of maps plays a sine and shows as one track per key on a timeline. Open the view of the `pat.timeline` node for the timeline with its ruler.")
+  (demo.pat.timeline "A pattern of maps plays a sine and shows as one track per key on a timeline, with the playhead of the clock. Open the view of the `pat.timeline` node for the timeline with its ruler, and click or drag on the ruler to move the playhead.")
   (demo.pat.voices "Three patterns each play a bell, and the bells sum into one reverb. Edit the strings and dial the cps.")
   (demo.pat.voices:bell "A bell for `demo.pat.voices`. Each note sets the pitch and starts the envelope.")
   (demo.sched "A pattern of maps plays a bass and a bell. `sched.split` routes each note by its voice key, `sched.gate` holds each bass note for its length, and `sched.filter` and `sched.trig` play the bell. Dial the cps, the lowest bell note and the pulse length.")
@@ -1210,8 +1213,10 @@
   (camera 220 250 1))
 
 (layout demo.pat.timeline
+  (bind18 100 260)
   (comment16 280 -30)
   (comment17 -60 420)
+  (comment19 100 222)
   (number1 840 160)
   (pat.key3 280 220)
   (pat.key5 505 220)

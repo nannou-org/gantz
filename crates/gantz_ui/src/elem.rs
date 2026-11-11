@@ -575,8 +575,8 @@ pub struct Canvas {
 /// the track. The `x` of each figure is its time in cycles.
 ///
 /// The element and the bound node share a map at the `view` keys of the
-/// bound state. Each entry is a list of two numbers, a start and an end in
-/// cycles, or a flag:
+/// bound state. Its entries of cycles are lists of two numbers, a start and
+/// an end:
 ///
 /// - `cycles` are the visible cycles. A pan or a zoom writes them.
 /// - `want` are the cycles that the element asks the node for figures of,
@@ -585,6 +585,14 @@ pub struct Canvas {
 ///   them when it stores the figures of `want`, and it clears `want`.
 /// - `stale` is the flag that the node sets when it runs and `want` is
 ///   clear, as its figures may then be out of date.
+/// - `pull` is the flag that the node sets to have the element queue one
+///   pull evaluation at the node. The element clears it, and `playhead`
+///   with it.
+/// - `playhead` is the path of the node whose state is the playhead, from
+///   the root graph, or `#f` for no playhead. The node writes it in a pull
+///   evaluation, the one evaluation that reaches every input of the node.
+/// - `follow` is the flag that keeps the playhead in view. The element
+///   writes it.
 ///
 /// The element asks for the visible cycles and as many again on each side.
 /// It asks at once while the figures do not cover the visible cycles, and a
@@ -592,6 +600,11 @@ pub struct Canvas {
 /// that nothing shows is never asked, and does no work. When no evaluation
 /// of the node follows an ask, the element queues a pull evaluation at the
 /// node.
+///
+/// The state of the playhead node is a number of cycles, or a map with that
+/// number as its `cycle` entry. The element draws the playhead there. A
+/// click or a drag on the ruler, or a drag of the playhead, writes the new
+/// number to that state and queues no evaluation.
 ///
 /// Without `view`, the tracks show the `x` range of the first panel, and
 /// neither pan nor zoom.
