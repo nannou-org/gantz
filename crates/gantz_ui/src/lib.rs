@@ -97,6 +97,7 @@
 //! | `(value)` | any, rendered as its representation. A figure shows its summary | `bind`, `wrap` (bool, default `#f`) |
 //! | `(plot)` | scope buffer or signal, a list of lists renders as stacked channels | `bind`, `mode` (`scope`/`signal`), `style` (`bars`/`line`), `color`, `grid`, `axes`, `interactive` (bools, default `#f`), `y-min`, `y-max`, `w`, `h` (numbers) |
 //! | `(canvas)` | a list of panels of figures, see [`figure`] | `bind`, `grid`, `axes`, `interactive` (bools, default `#f`), `w`, `h` (numbers, the available size when absent) |
+//! | `(timeline)` | a list of panels of figures, one per track, with time in cycles as `x` | `bind`, `view` (list of keys of the view map), `beats` (positive int, default 4), `compact` (bool, default `#f`), `pull` (bool, default `#t`), `w`, `h` (numbers, the available size when absent). See [`Timeline`] |
 //!
 //! ## Embedding
 //!
@@ -135,9 +136,9 @@
 //! A `dialer`, `toggle`, `choice`, `text-input`, `bound` or `color` with a
 //! `bind` takes `at`, a list of keys into the bound state, such as
 //! `(at freq value)`. The control reads and writes the value at those keys
-//! of the nested hash maps, and keeps the other entries. A `label` or
-//! `canvas` with a `bind` also takes `at`, and shows the value at those
-//! keys. See [`At`].
+//! of the nested hash maps, and keeps the other entries. A `label`,
+//! `canvas` or `timeline` with a `bind` also takes `at`, and shows the value
+//! at those keys. See [`At`].
 //!
 //! # Identity and keys
 //!
@@ -190,7 +191,7 @@ pub use elem::{
     ATTRS_MARKER, Align, At, BindPath, Bound, Button, Canvas, Choice, Col, Color, Dialer,
     DialerStyle, Edit, Element, EnvelopeElem, ErrorElem, Field, File, Frame, Grid, Key, Label,
     Matrix, Plot, PlotMode, PlotStyle, RESERVED_TAGS, RefGui, Rgba, Row, Scope, Sep, Space,
-    TextInput, Toggle, Tone, Value,
+    TextInput, Timeline, Toggle, Tone, Value,
 };
 pub use encode::encode;
 pub use figure::{Figures, decode_figures};

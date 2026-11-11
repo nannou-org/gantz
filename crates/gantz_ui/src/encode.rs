@@ -200,6 +200,19 @@ pub fn encode(elem: &Element) -> Datum {
             push_key(&mut attrs, &e.key);
             form("canvas", attrs, Vec::new(), &[])
         }
+        Element::Timeline(e) => {
+            let mut attrs = Vec::new();
+            push_bind(&mut attrs, &e.bind);
+            push_at(&mut attrs, &e.at);
+            push_keys(&mut attrs, "view", &e.view);
+            push_int(&mut attrs, "beats", e.beats.map(i64::from));
+            push_bool(&mut attrs, "compact", e.compact, false);
+            push_bool(&mut attrs, "pull", e.pull, true);
+            push_f32(&mut attrs, "w", e.w);
+            push_f32(&mut attrs, "h", e.h);
+            push_key(&mut attrs, &e.key);
+            form("timeline", attrs, Vec::new(), &[])
+        }
         Element::Envelope(e) => {
             let mut attrs = Vec::new();
             push_on(&mut attrs, &e.on);
@@ -323,9 +336,13 @@ fn push_on(attrs: &mut Vec<Datum>, v: &Option<Edit>) {
 }
 
 fn push_at(attrs: &mut Vec<Datum>, v: &Option<At>) {
+    push_keys(attrs, "at", v);
+}
+
+fn push_keys(attrs: &mut Vec<Datum>, name: &str, v: &Option<At>) {
     if let Some(At(keys)) = v {
         let keys = keys.iter().map(|k| Datum::Sym(k.clone())).collect();
-        attrs.push(entry("at", Datum::Seq(keys)));
+        attrs.push(entry(name, Datum::Seq(keys)));
     }
 }
 
@@ -406,7 +423,7 @@ mod tests {
     use crate::elem::{
         Align, Bound, Button, Canvas, Choice, Col, Color, Dialer, DialerStyle, EnvelopeElem,
         ErrorElem, File, Frame, Grid, Label, Matrix, Plot, PlotMode, PlotStyle, RefGui, Row, Scope,
-        Sep, Space, TextInput, Toggle, Tone, Value,
+        Sep, Space, TextInput, Timeline, Toggle, Tone, Value,
     };
 
     fn roundtrips(elem: Element) {
@@ -702,6 +719,22 @@ mod tests {
             mono: true,
             frame: false,
             ..TextInput::default()
+        }));
+    }
+
+    #[test]
+    fn timelines_round_trip() {
+        roundtrips(Element::Timeline(Timeline::default()));
+        roundtrips(Element::Timeline(Timeline {
+            bind: Some(BindPath(vec![])),
+            at: Some(At(vec!["figures".into()])),
+            view: Some(At(vec!["view".into()])),
+            beats: Some(3),
+            compact: true,
+            pull: false,
+            w: Some(240.0),
+            h: Some(80.0),
+            key: Some(Key::Int(1)),
         }));
     }
 

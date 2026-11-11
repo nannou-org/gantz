@@ -13,7 +13,7 @@ use crate::elem::{
     ATTRS_MARKER, Align, At, BindPath, Bound, Button, Canvas, Choice, Col, Color, Dialer,
     DialerStyle, Edit, Element, EnvelopeElem, ErrorElem, Field, File, Frame, Grid, Key, Label,
     Matrix, Plot, PlotMode, PlotStyle, RESERVED_TAGS, RefGui, Rgba, Row, Scope, Sep, Space,
-    TextInput, Toggle, Tone, Value,
+    TextInput, Timeline, Toggle, Tone, Value,
 };
 use crate::envelope::{Envelope, Segment, Shape};
 use crate::sexpr;
@@ -82,6 +82,7 @@ const KNOWN_TAGS: &[&str] = &[
     "value",
     "plot",
     "canvas",
+    "timeline",
     "envelope",
     "ref-gui",
 ];
@@ -526,6 +527,31 @@ fn elem(ctx: &mut Ctx, path: &mut Vec<usize>, depth: usize, expr: Datum) -> Elem
                 grid,
                 axes,
                 interactive,
+                key,
+            })
+        }
+        "timeline" => {
+            let mut a = Attrs::new(ctx, path, &tag, set);
+            let bind = a.bind();
+            let at = a.at();
+            let view = a.take("view", "a list of keys", as_texts).map(At);
+            let beats = a.take("beats", "a positive integer", as_cols);
+            let compact = a.bool_or("compact", false);
+            let pull = a.bool_or("pull", true);
+            let w = a.f32("w");
+            let h = a.f32("h");
+            let key = a.key();
+            a.finish();
+            warn_ignored(ctx, path, &tag, rest.len());
+            Element::Timeline(Timeline {
+                bind,
+                at,
+                view,
+                beats,
+                compact,
+                pull,
+                w,
+                h,
                 key,
             })
         }

@@ -132,6 +132,8 @@ pub enum Element {
     Plot(Plot),
     /// A figure that bound state holds, `(canvas)`. See [`crate::figure`].
     Canvas(Canvas),
+    /// Tracks of figures on one time axis, `(timeline)`. See [`Timeline`].
+    Timeline(Timeline),
     /// An editor of a breakpoint envelope, `(envelope)`. See
     /// [`crate::envelope`].
     Envelope(EnvelopeElem),
@@ -566,6 +568,57 @@ pub struct Canvas {
     pub key: Option<Key>,
 }
 
+/// Tracks of figures on one time axis, with a ruler in cycles.
+///
+/// The bound state is a list of panels, as a `canvas` binds. See
+/// [`crate::figure`]. Each panel is one track, and its title is the name of
+/// the track. The `x` of each figure is its time in cycles.
+///
+/// The element and the bound node share a map at the `view` keys of the
+/// bound state. Each entry is a list of two numbers, a start and an end in
+/// cycles, or a flag:
+///
+/// - `cycles` are the visible cycles. A pan or a zoom writes them.
+/// - `want` are the cycles that the element asks the node for figures of,
+///   or `#f` when it asks for none.
+/// - `queried` are the cycles of the figures in the state. The node writes
+///   them when it stores the figures of `want`, and it clears `want`.
+/// - `stale` is the flag that the node sets when it runs and `want` is
+///   clear, as its figures may then be out of date.
+///
+/// The element asks for the visible cycles and as many again on each side.
+/// It asks at once while the figures do not cover the visible cycles, and a
+/// few times a second while the figures are stale or off centre. A node
+/// that nothing shows is never asked, and does no work. When no evaluation
+/// of the node follows an ask, the element queues a pull evaluation at the
+/// node.
+///
+/// Without `view`, the tracks show the `x` range of the first panel, and
+/// neither pan nor zoom.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Timeline {
+    /// The bound node path.
+    pub bind: Option<BindPath>,
+    /// The keys of the tracks within the bound state. See [`At`].
+    pub at: Option<At>,
+    /// The keys of the view map within the bound state. See [`At`].
+    pub view: Option<At>,
+    /// The beats that the grid divides each cycle into. Four when absent.
+    pub beats: Option<u32>,
+    /// Whether the tracks draw as thin rows with no ruler and no names, and
+    /// neither pan nor zoom, for a small node body.
+    pub compact: bool,
+    /// Whether the element queues a pull evaluation at the bound node when
+    /// no other evaluation follows an ask.
+    pub pull: bool,
+    /// Width, the available width when absent.
+    pub w: Option<f32>,
+    /// Height, the available height when absent.
+    pub h: Option<f32>,
+    /// Identity override.
+    pub key: Option<Key>,
+}
+
 /// An editor of a breakpoint envelope. See [`crate::envelope`].
 ///
 /// It shows its `value` envelope. Points drag, segments bend, a double
@@ -652,6 +705,7 @@ impl Element {
             Element::Value(_) => "value",
             Element::Plot(_) => "plot",
             Element::Canvas(_) => "canvas",
+            Element::Timeline(_) => "timeline",
             Element::Envelope(_) => "envelope",
             Element::RefGui(_) => "ref-gui",
             Element::Error(_) => "error",
@@ -693,6 +747,7 @@ impl Element {
             Element::Value(e) => e.key.as_ref(),
             Element::Plot(e) => e.key.as_ref(),
             Element::Canvas(e) => e.key.as_ref(),
+            Element::Timeline(e) => e.key.as_ref(),
             Element::Envelope(e) => e.key.as_ref(),
             Element::RefGui(e) => e.key.as_ref(),
             Element::Error(_) => None,
@@ -877,6 +932,22 @@ impl Default for TextInput {
             frame: true,
             push: true,
             tip: None,
+            key: None,
+        }
+    }
+}
+
+impl Default for Timeline {
+    fn default() -> Self {
+        Timeline {
+            bind: None,
+            at: None,
+            view: None,
+            beats: None,
+            compact: false,
+            pull: true,
+            w: None,
+            h: None,
             key: None,
         }
     }
