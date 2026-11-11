@@ -19,6 +19,7 @@ pub fn pane_key(pane: &Pane) -> String {
         Pane::Graphs => "graphs".to_string(),
         Pane::GuiPreview => "gui-preview".to_string(),
         Pane::GuiTree => "gui-tree".to_string(),
+        Pane::Timeline => "timeline".to_string(),
         Pane::GuiPerf => "gui-perf".to_string(),
         Pane::History => "history".to_string(),
         Pane::Logs => "logs".to_string(),

@@ -97,7 +97,7 @@
 //! | `(value)` | any, rendered as its representation. A figure shows its summary | `bind`, `wrap` (bool, default `#f`) |
 //! | `(plot)` | scope buffer or signal, a list of lists renders as stacked channels | `bind`, `mode` (`scope`/`signal`), `style` (`bars`/`line`), `color`, `grid`, `axes`, `interactive` (bools, default `#f`), `y-min`, `y-max`, `w`, `h` (numbers) |
 //! | `(canvas)` | a list of panels of figures, see [`figure`] | `bind`, `grid`, `axes`, `interactive` (bools, default `#f`), `w`, `h` (numbers, the available size when absent) |
-//! | `(timeline)` | a list of panels of figures, one per track, with time in cycles as `x` | `bind`, `view` (list of keys of the view map), `beats` (positive int, default 4), `compact` (bool, default `#f`), `pull` (bool, default `#t`), `w`, `h` (numbers, the available size when absent). See [`Timeline`] |
+//! | `(timeline)` | a list of panels of figures, one per track, with time in cycles as `x` | `bind`, `view` (list of keys of the view map), `name` (string), `beats` (positive int, default 4), `compact` (bool, default `#f`), `pull` (bool, default `#t`), `w`, `h` (numbers, the available size when absent). See [`Timeline`] |
 //!
 //! ## Embedding
 //!

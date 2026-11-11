@@ -25,6 +25,10 @@ use serde::{Deserialize, Serialize};
 /// by it.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Ptimeline {
+    /// The name of the tracks as a group, in the timeline pane of a graph.
+    /// The pane shows the name of the node and its index when it is empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    name: String,
     /// The start of the visible cycles of a new node.
     start: Ratio<i64>,
     /// The end of the visible cycles of a new node.
@@ -112,6 +116,7 @@ impl Ptimeline {
                     self.end = r.max(self.start + plot::SPAN_STEP);
                 }
             }
+            ("name", Datum::Str(name)) => self.name = name.clone(),
             ("beats", v) => self.beats = count(v, Self::MAX_BEATS).map_or(self.beats, |n| n as u16),
             ("res", v) => self.res = count(v, Self::MAX_RES).map_or(self.res, |n| n as u16),
             ("color", Datum::Str(c)) => self.color = Rgba::parse(c).map(|c| c.0).or(self.color),
@@ -134,6 +139,7 @@ impl Ptimeline {
             at: Some(At(vec![FIGURES.into()])),
             view: Some(At(vec![VIEW.into()])),
             beats: Some(self.beats.into()),
+            name: (!self.name.is_empty()).then(|| self.name.clone()),
             compact,
             ..gantz_ui::Timeline::default()
         })
@@ -160,6 +166,17 @@ impl Ptimeline {
         let keys = plot::key_color_rows(&self.key_colors);
         let n_keys = keys.len();
         vec![
+            row(
+                "name",
+                Element::TextInput(gantz_ui::TextInput {
+                    on: Some(Edit("name".into())),
+                    value: Some(self.name.clone()),
+                    hint: Some("group".into()),
+                    tip: Some("the name of the tracks as a group, in the timeline pane".into()),
+                    ..gantz_ui::TextInput::default()
+                }),
+                1,
+            ),
             row(
                 "state",
                 Element::Label(Label {
@@ -231,6 +248,7 @@ impl Ptimeline {
 impl Default for Ptimeline {
     fn default() -> Self {
         Ptimeline {
+            name: String::new(),
             start: Ratio::from_integer(0),
             end: Ratio::from_integer(4),
             beats: Self::DEFAULT_BEATS,
@@ -359,6 +377,9 @@ impl NodeDef for Ptimeline {
 /// `(pat.timeline #:end 8 #:beats 3 #:width 240)`.
 pub(crate) fn read_spec(args: SugarArgs<'_>) -> Result<Datum, FormatError> {
     let mut p = Ptimeline::default();
+    if let Some(name) = args.keyword_strs("name")?.pop() {
+        p.name = name;
+    }
     if let Some(start) = plot::ratio_keyword(&args, "start")? {
         p.start = start;
     }
@@ -395,6 +416,9 @@ pub(crate) fn write_spec(node: &Datum) -> Option<String> {
         return None;
     }
     let mut kws = vec![];
+    if !p.name.is_empty() {
+        kws.push(format!("#:name {:?}", p.name));
+    }
     if p.start != d.start {
         kws.push(format!("#:start {}", p.start));
     }
@@ -498,5 +522,25 @@ mod tests {
             node.edit("key-add", &Datum::Null).unwrap().key_colors.len(),
             1
         );
+    }
+
+    /// The name of the group reaches the element and the keyword form. An
+    /// empty name is left out of both.
+    #[test]
+    fn the_name_reaches_the_element_and_the_keyword_form() {
+        let name = |node: &Ptimeline| match node.timeline(false) {
+            Element::Timeline(t) => t.name,
+            _ => panic!("the view is a timeline"),
+        };
+        let unnamed = Ptimeline::default();
+        let named = unnamed.edit("name", &Datum::Str("drums".into())).unwrap();
+        assert_eq!(name(&named).as_deref(), Some("drums"));
+        assert_eq!(name(&unnamed), None);
+        let form = |node: &Ptimeline| write_spec(&tagged(node).unwrap());
+        assert_eq!(
+            form(&named).as_deref(),
+            Some("(pat.timeline #:name \"drums\")")
+        );
+        assert_eq!(form(&unnamed).as_deref(), Some("pat.timeline"));
     }
 }

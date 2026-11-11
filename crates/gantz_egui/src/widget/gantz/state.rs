@@ -527,6 +527,7 @@ pub struct ViewToggles {
     pub steel: bool,
     pub gui_preview: bool,
     pub gui_tree: bool,
+    pub timeline: bool,
     pub graph_config: bool,
     /// Where the status line shows.
     pub status: StatusStyle,
@@ -561,6 +562,7 @@ impl Default for ViewToggles {
             steel: false,
             gui_preview: false,
             gui_tree: false,
+            timeline: false,
             graph_config: true,
             status: StatusStyle::default(),
             window: WindowStyle::default(),

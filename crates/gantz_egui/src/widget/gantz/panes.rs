@@ -54,6 +54,7 @@ pub(super) fn render_pane<Access>(
         Pane::Steel => render_steel(cx, ui),
         Pane::GuiPreview => render_gui_preview(cx, ui),
         Pane::GuiTree => render_gui_tree(cx, ui),
+        Pane::Timeline => render_timeline(cx, ui),
         Pane::VmPerf => {
             if let Some(ref mut capture) = cx.gantz.perf_vm {
                 perf_view("VM Perf", capture, ui);
@@ -875,6 +876,126 @@ where
     })
     .inner;
     if let Some(payloads) = payloads.flatten() {
+        gantz_response.responses.extend(Some(&head), payloads);
+    }
+}
+
+/// A node of the focused graph whose pane is a `timeline` element.
+struct TimelineNode {
+    /// The index of the node in the graph.
+    ix: node::Id,
+    /// The element.
+    elem: gantz_ui::Timeline,
+    /// The name of the group of the node in the timeline pane.
+    name: String,
+    /// The input count of the node, for its pull evaluation.
+    n_inputs: usize,
+}
+
+/// The nodes of `graph` whose pane is a `timeline` element, in index order.
+/// A node whose element has no name takes the name of the node and its index.
+fn timeline_nodes(
+    env: &Env<'_>,
+    codec: &crate::node::NodeCodec,
+    graph: &gantz_ca::DataGraph,
+    instances: &crate::node::NodeInstances,
+) -> Vec<TimelineNode> {
+    use petgraph::visit::{IntoNodeReferences, NodeRef};
+    let get_node = |ca: &gantz_ca::ContentAddr| env.node(ca);
+    let meta = gantz_core::node::MetaCtx::new(&get_node);
+    let timeline = |ix: node::Id, inst: &crate::node::NodeUiInstance| {
+        let def = crate::node::DefNode::of(&inst.node)?;
+        let Some(gantz_ui::Element::Timeline(elem)) = def.pane() else {
+            return None;
+        };
+        let named = elem.name.clone().filter(|name| !name.is_empty());
+        Some(TimelineNode {
+            ix,
+            elem: elem.clone(),
+            name: named.unwrap_or_else(|| format!("{} {ix}", inst.node.name(env))),
+            n_inputs: gantz_core::Node::n_inputs(&*inst.node, meta),
+        })
+    };
+    graph
+        .node_references()
+        .filter_map(|n| {
+            let ix = n.id().index();
+            match instances.peek(ix, n.weight()) {
+                Some(inst) => timeline(ix, inst),
+                None => timeline(ix, &codec.reify(n.weight()).ok()?),
+            }
+        })
+        .collect()
+}
+
+/// Render the timeline pane: the tracks of every timeline node of the
+/// focused graph on one time axis, as one group per node. See
+/// [`render_pane`].
+fn render_timeline<Access>(cx: &mut PaneCtx<'_, '_, Access>, ui: &mut egui::Ui)
+where
+    Access: HeadAccess,
+{
+    let PaneCtx {
+        gantz,
+        access,
+        focused_head,
+        response: gantz_response,
+        ..
+    } = cx;
+    let Some(head) = access.heads().get(*focused_head).cloned() else {
+        pane_ui(ui, |ui| ui.weak("no focused graph"));
+        return;
+    };
+    let env = gantz.env;
+    let codec = gantz.codec;
+    let payloads = pane_ui(ui, |ui| {
+        access.with_head_mut(&head, |data| {
+            let nodes = timeline_nodes(env, codec, data.graph, data.instances);
+            if nodes.is_empty() {
+                ui.centered_and_justified(|ui| ui.weak("no timeline node in this graph"));
+                return vec![];
+            }
+            let sources: Vec<_> = nodes
+                .iter()
+                .map(|node| crate::ui_tree::timeline::Source {
+                    path: vec![node.ix],
+                    elem: &node.elem,
+                    name: node.name.clone(),
+                })
+                .collect();
+            let (inlets, outlets) = crate::inlet_outlet_ids(env, data.graph, Some(data.instances));
+            let mut writes = Vec::new();
+            let mut ctx = NodeCtx::new(
+                env,
+                data.graph,
+                &[],
+                &inlets,
+                &outlets,
+                &[],
+                data.vm,
+                &mut writes,
+            );
+            let id = egui::Id::new(("gantz-timeline-pane", &head));
+            let size = ui.available_size();
+            let shown = crate::ui_tree::timeline::show_sources(&sources, id, size, &mut ctx, ui);
+            // A pull entry fn's identity covers the input count of its node.
+            let pulls = shown.pulls.iter().filter_map(|path| {
+                let node = nodes.iter().find(|node| path.as_slice() == [node.ix])?;
+                let n = u8::try_from(node.n_inputs).ok()?;
+                let ep = gantz_core::compile::entrypoint::pull(path.clone(), n);
+                Some(DynResponse::new(crate::EvalEntry(ep)))
+            });
+            let mut payloads: Vec<DynResponse> = pulls.collect();
+            payloads.extend(
+                writes
+                    .drain(..)
+                    .map(|w| DynResponse::new(crate::StateWritten(w))),
+            );
+            payloads
+        })
+    })
+    .inner;
+    if let Some(payloads) = payloads {
         gantz_response.responses.extend(Some(&head), payloads);
     }
 }

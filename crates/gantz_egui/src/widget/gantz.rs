@@ -534,6 +534,7 @@ impl<'a> Gantz<'a> {
         // persisted before they existed lack them.
         sync_singleton_pane(&mut tree, Pane::GuiPreview);
         sync_singleton_pane(&mut tree, Pane::GuiTree);
+        sync_singleton_pane(&mut tree, Pane::Timeline);
 
         // Check the `view_toggles` match the pane visibility.
         set_tile_visibility(&mut tree, &state.view_toggles);
@@ -1037,6 +1038,7 @@ where
                     | Pane::Steel
                     | Pane::GuiPreview
                     | Pane::GuiTree
+                    | Pane::Timeline
                     | Pane::Graph(_)
                     | Pane::NodeView(_)
             )

@@ -104,6 +104,20 @@ impl DefNode {
         self.desc.view.body.as_ref()
     }
 
+    /// The tree that a pane of the node shows, if any: the pane tree that
+    /// the view gives, or else the body. Its bind paths start from the node.
+    pub fn pane(&self) -> Option<&gantz_ui::Element> {
+        let view = &self.desc.view;
+        view.pane.as_ref().or(view.body.as_ref())
+    }
+
+    /// The node as a [`DefNode`], if it is one.
+    pub fn of(node: &DynNode) -> Option<&DefNode> {
+        let node: &dyn gantz_core::Node = &**node;
+        let any: &dyn Any = node;
+        any.downcast_ref()
+    }
+
     /// The stored form of the node.
     pub fn erase(&self) -> NodeData {
         let mut data = NodeData::new(self.tag(), self.fields.clone());
@@ -472,10 +486,7 @@ pub fn dyn_def_kind(def: Arc<dyn DynNodeDef>) -> Kind {
 /// Panics if `node` is not a [`DefNode`]. That [`Kind`] pairs this eraser only
 /// with the nodes that it reifies.
 fn erase(node: &DynNode) -> Result<NodeData, gantz_core::data::EraseNodeError> {
-    let node: &dyn gantz_core::Node = &**node;
-    let any: &dyn Any = node;
-    let node = any.downcast_ref::<DefNode>().expect("a def node");
-    Ok(node.erase())
+    Ok(DefNode::of(node).expect("a def node").erase())
 }
 
 fn socket_doc(doc: &gantz_nodedef::SocketDoc) -> crate::SocketDoc {

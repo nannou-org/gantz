@@ -616,6 +616,9 @@ pub struct Timeline {
     pub at: Option<At>,
     /// The keys of the view map within the bound state. See [`At`].
     pub view: Option<At>,
+    /// The name of the tracks as a group, for a host that shows the tracks
+    /// of several timelines together.
+    pub name: Option<String>,
     /// The beats that the grid divides each cycle into. Four when absent.
     pub beats: Option<u32>,
     /// Whether the tracks draw as thin rows with no ruler and no names, and
@@ -956,6 +959,7 @@ impl Default for Timeline {
             bind: None,
             at: None,
             view: None,
+            name: None,
             beats: None,
             compact: false,
             pull: true,
