@@ -78,6 +78,16 @@ fn timeline_update() {
                      (hash-ref (view (pat/timeline-update bound p 8 conf '(3) '())) 'playhead)
                      (hash-ref (view (pat/timeline-update bound p 8 conf '(3) #f)) 'playhead)))",
         ),
+        // The revision of the figures goes up with each ask that is served,
+        // and stays with an evaluation that serves none.
+        (
+            "the_revision_goes_up_with_each_served_ask",
+            "(1 1 2)",
+            "(let ((asked (hash-insert again 'view (hash-insert (view again) 'want (list 0.0 1.0)))))
+               (list (hash-ref (view served) 'rev)
+                     (hash-ref (view again) 'rev)
+                     (hash-ref (view (pat/timeline-update asked p 8 conf (quote ()) #f)) 'rev)))",
+        ),
         // A non-pattern input serves an ask with no tracks.
         (
             "a_non_pattern_gives_no_tracks",

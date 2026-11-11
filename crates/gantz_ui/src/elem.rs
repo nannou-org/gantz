@@ -585,6 +585,9 @@ pub struct Canvas {
 ///   them when it stores the figures of `want`, and it clears `want`.
 /// - `stale` is the flag that the node sets when it runs and `want` is
 ///   clear, as its figures may then be out of date.
+/// - `rev` is the revision of the figures, an integer that the node changes
+///   whenever it stores new figures. The element decodes the figures again
+///   only when it changes.
 /// - `pull` is the flag that the node sets to have the element queue one
 ///   pull evaluation at the node. The element clears it, and `playhead`
 ///   with it.

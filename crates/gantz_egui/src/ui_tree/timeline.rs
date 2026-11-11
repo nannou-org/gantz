@@ -18,6 +18,7 @@ use crate::node;
 use egui_timeline as tl;
 use gantz_ui::At;
 use gantz_ui::figure::{Figure, Panel};
+use std::sync::Arc;
 use steel::SteelVal;
 
 /// How a timeline draws.
@@ -72,6 +73,9 @@ pub(crate) struct Sync {
     pub playhead: Option<Vec<usize>>,
     /// Whether the view keeps the playhead visible.
     pub follow: bool,
+    /// The revision of the figures in the state. The node changes it
+    /// whenever it stores new figures.
+    pub rev: Option<i64>,
 }
 
 /// What the element does to keep the figures current.
@@ -90,6 +94,47 @@ struct Asked {
     at: f64,
     /// Whether a pull evaluation followed the ask.
     pulled: bool,
+}
+
+/// One `timeline` element and the node that it binds, as one group of a
+/// timeline.
+pub struct Source<'a> {
+    /// The path that the bind of the element resolves to.
+    pub path: Vec<node::Id>,
+    /// The element.
+    pub elem: &'a gantz_ui::Timeline,
+    /// The name of the group.
+    pub name: String,
+}
+
+/// The outcome of one frame of the timeline of some sources.
+pub struct SourcesShown {
+    pub response: egui::Response,
+    /// The paths of the nodes to queue a pull evaluation at.
+    pub pulls: Vec<Vec<node::Id>>,
+}
+
+/// What a timeline reads of one source.
+struct Read {
+    /// The state of the bound node.
+    state: Option<SteelVal>,
+    /// The tracks of the source.
+    figs: Arc<gantz_ui::Figures>,
+    /// The view map of the source.
+    sync: Sync,
+    /// The state of the playhead node of the source.
+    playhead: Option<SteelVal>,
+}
+
+/// The figures of a source as a timeline last decoded them, in egui temp
+/// memory.
+#[derive(Clone)]
+struct Decoded {
+    /// The revision of the figures. See [`Sync::rev`].
+    rev: i64,
+    /// The frame that last drew the figures.
+    frame: u64,
+    figs: Arc<gantz_ui::Figures>,
 }
 
 /// The seconds between the asks of an element whose figures cover the
@@ -146,6 +191,42 @@ impl Sync {
             pull: flag("pull"),
             playhead: at("playhead").as_ref().and_then(node_path),
             follow: flag("follow"),
+            rev: match at("rev") {
+                Some(SteelVal::IntV(rev)) => i64::try_from(rev).ok(),
+                _ => None,
+            },
+        }
+    }
+}
+
+impl Read {
+    /// What the timeline with the id `id` reads of `source`.
+    fn new(source: &Source<'_>, id: egui::Id, ctx: &dyn TreeState, ui: &egui::Ui) -> Self {
+        let state = ctx.value_at(&source.path).ok().flatten();
+        let keyed = |keys: &Option<At>| match (keys, &state) {
+            (Some(at), Some(state)) => super::state_at(state, &at.0),
+            _ => None,
+        };
+        let tracks = match &source.elem.at {
+            Some(_) => keyed(&source.elem.at),
+            None => state.clone(),
+        };
+        let sync = keyed(&source.elem.view)
+            .map(|view| Sync::read(&view))
+            .unwrap_or_default();
+        let figs = match tracks {
+            Some(val) => figures(&val, sync.rev, id, ui),
+            None => Arc::default(),
+        };
+        let playhead = sync
+            .playhead
+            .as_ref()
+            .and_then(|path| ctx.value_at(path).ok().flatten());
+        Read {
+            state,
+            figs,
+            sync,
+            playhead,
         }
     }
 }
@@ -180,65 +261,39 @@ pub(crate) fn with_playhead_cycle(state: &SteelVal, cycle: f64) -> SteelVal {
     }
 }
 
-/// One `timeline` element and the node that it binds, as one group of a
-/// timeline.
-pub struct Source<'a> {
-    /// The path that the bind of the element resolves to.
-    pub path: Vec<node::Id>,
-    /// The element.
-    pub elem: &'a gantz_ui::Timeline,
-    /// The name of the group.
-    pub name: String,
-}
-
-/// The outcome of one frame of the timeline of some sources.
-pub struct SourcesShown {
-    pub response: egui::Response,
-    /// The paths of the nodes to queue a pull evaluation at.
-    pub pulls: Vec<Vec<node::Id>>,
-}
-
-/// What a timeline reads of one source.
-struct Read {
-    /// The state of the bound node.
-    state: Option<SteelVal>,
-    /// The tracks of the source.
-    figs: gantz_ui::Figures,
-    /// The view map of the source.
-    sync: Sync,
-    /// The state of the playhead node of the source.
-    playhead: Option<SteelVal>,
-}
-
-impl Read {
-    fn new(source: &Source<'_>, ctx: &dyn TreeState) -> Self {
-        let state = ctx.value_at(&source.path).ok().flatten();
-        let keyed = |keys: &Option<At>| match (keys, &state) {
-            (Some(at), Some(state)) => super::state_at(state, &at.0),
-            _ => None,
+/// The figures that the state value `val` lists, for the element with the
+/// id `id`.
+///
+/// The decode of the figures is most of the cost of a frame of a timeline.
+/// With `rev`, the revision of the figures in the view map, the figures are
+/// decoded again only when the revision is not that of the last frame. An
+/// element that the last frame did not draw decodes them again, as it has
+/// not seen the revisions since.
+fn figures(
+    val: &SteelVal,
+    rev: Option<i64>,
+    id: egui::Id,
+    ui: &egui::Ui,
+) -> Arc<gantz_ui::Figures> {
+    let id = id.with("figures");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let cached: Option<Decoded> = ui.data(|d| d.get_temp(id));
+    let current = cached.filter(|cached| Some(cached.rev) == rev && cached.frame + 1 >= frame);
+    let figs = match current {
+        Some(cached) => cached.figs,
+        None => Arc::new(gantz_ui::decode_figures(&gantz_ui::codec::steel::lower(
+            val,
+        ))),
+    };
+    if let Some(rev) = rev {
+        let decoded = Decoded {
+            rev,
+            frame,
+            figs: figs.clone(),
         };
-        let tracks = match &source.elem.at {
-            Some(_) => keyed(&source.elem.at),
-            None => state.clone(),
-        };
-        let figs = match tracks {
-            Some(val) => gantz_ui::decode_figures(&gantz_ui::codec::steel::lower(&val)),
-            None => gantz_ui::Figures::default(),
-        };
-        let sync = keyed(&source.elem.view)
-            .map(|view| Sync::read(&view))
-            .unwrap_or_default();
-        let playhead = sync
-            .playhead
-            .as_ref()
-            .and_then(|path| ctx.value_at(path).ok().flatten());
-        Read {
-            state,
-            figs,
-            sync,
-            playhead,
-        }
+        ui.data_mut(|d| d.insert_temp(id, decoded));
     }
+    figs
 }
 
 /// Show the tracks of `sources` as one timeline, with one group per source.
@@ -256,7 +311,13 @@ pub fn show_sources(
     ctx: &mut dyn TreeState,
     ui: &mut egui::Ui,
 ) -> SourcesShown {
-    let reads: Vec<Read> = sources.iter().map(|s| Read::new(s, ctx)).collect();
+    // Revisions are local to a node. Removing a group can shift the other
+    // groups up, and a graph removal can also reuse a node index.
+    let source_id = |source: &Source<'_>| id.with((sources.len(), &source.path));
+    let reads: Vec<Read> = sources
+        .iter()
+        .map(|source| Read::new(source, source_id(source), ctx, ui))
+        .collect();
     let (Some(first), Some(lead)) = (sources.first(), reads.first()) else {
         let (_, response) = ui.allocate_exact_size(size, egui::Sense::hover());
         return SourcesShown {
@@ -301,7 +362,7 @@ pub fn show_sources(
         let Some(At(keys)) = &source.elem.view else {
             continue;
         };
-        let ask = ask(&read.sync, cycles, id.with(g), ui);
+        let ask = ask(&read.sync, cycles, source_id(source), ui);
         let want = match ask {
             Some(Ask::Want(want)) => Some(want),
             _ => None,

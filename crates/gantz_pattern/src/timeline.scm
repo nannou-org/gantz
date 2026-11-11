@@ -25,7 +25,7 @@
 ;;
 ;; `now` is the entry that the view has. `here` is the path of the graph of
 ;; the timeline node. `bind` is the value of the playhead input: a path
-;; within that graph, as a `bind` node gives it. Only a pull evaluation
+;; within that graph, from a `bind` node. Only a pull evaluation
 ;; reaches a `bind` node. Any other evaluation brings no path, as does an
 ;; input with no connection, and the entry stays as it is. A timeline that
 ;; queues a pull evaluation clears the entry first.
@@ -34,14 +34,21 @@
       (append here bind)
       now))
 
+;; The revision of the figures of the view `view`, an integer that starts at
+;; 0.
+(define (pat//timeline-rev view)
+  (let ((rev (hash-try-get view 'rev)))
+    (if (integer? rev) rev 0)))
+
 ;; The state of a `pat.timeline` node after an evaluation with the pattern
 ;; `p`.
 ;;
 ;; `st` is the state, a map. Its `view` entry is the map that the node shares
 ;; with each timeline that shows it. When `want` of the view is a list of two
 ;; cycles, the new state has the `figures` of `p` over them and their
-;; `summary`. Those cycles become `queried` of the view, and `want` and
-;; `stale` are cleared. Otherwise only `stale` of the view is set, as `p` may
+;; `summary`. Those cycles become `queried` of the view, `want` and `stale`
+;; are cleared, and `rev` of the view goes up by one, as the figures are
+;; new. Otherwise only `stale` of the view is set, as `p` may
 ;; differ from the pattern of the figures. A timeline that shows the node
 ;; then asks again. A node that nothing shows is never asked, and runs no
 ;; query.
@@ -71,9 +78,12 @@
                     (hash-ref m 'summary))
                    'view
                    (hash-insert
-                    (hash-insert (hash-insert view 'queried want) 'want #f)
-                    'stale
-                    #f)))
+                    (hash-insert
+                     (hash-insert (hash-insert view 'queried want) 'want #f)
+                     'stale
+                     #f)
+                    'rev
+                    (+ 1 (pat//timeline-rev view)))))
                 (if (hash-try-get view 'stale)
                     (if moved (hash-insert st 'view view) st)
                     (hash-insert st 'view (hash-insert view 'stale #t))))))))))
