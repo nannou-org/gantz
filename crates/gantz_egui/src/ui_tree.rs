@@ -57,6 +57,12 @@ pub mod timeline;
 /// The node state that a tree's bound controls read and write. See the
 /// module docs.
 pub trait TreeState {
+    /// An identity shared by views of the same node states. Without one,
+    /// each view tracks its own evaluation requests.
+    fn state_id(&self) -> Option<egui::Id> {
+        None
+    }
+
     /// The state at `path`, if any.
     fn value_at(&self, path: &[node::Id]) -> Result<Option<SteelVal>, SteelErr>;
 
@@ -1234,6 +1240,10 @@ impl Walk<'_> {
 }
 
 impl TreeState for NodeCtx<'_> {
+    fn state_id(&self) -> Option<egui::Id> {
+        Some(egui::Id::new(self.vm().engine_id()))
+    }
+
     fn value_at(&self, path: &[node::Id]) -> Result<Option<SteelVal>, SteelErr> {
         self.extract_value_at(path)
     }

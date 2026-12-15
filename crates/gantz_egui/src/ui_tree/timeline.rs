@@ -343,6 +343,8 @@ pub fn show_sources(
         .collect();
     let shown = timeline_body(&groups, view, params, id, size, ui);
 
+    // The graph strip and the pane can both see the same pending request.
+    let state_id = ctx.state_id().unwrap_or(id);
     let mut set = |path: &[node::Id], val: SteelVal| {
         if let Err(e) = ctx.set_value_at(path, val) {
             log::warn!("failed to write the state of a timeline at {path:?}: {e}");
@@ -362,7 +364,8 @@ pub fn show_sources(
         let Some(At(keys)) = &source.elem.view else {
             continue;
         };
-        let ask = ask(&read.sync, cycles, source_id(source), ui);
+        let request = state_id.with((&source.path, keys));
+        let ask = ask(&read.sync, cycles, request, ui);
         let want = match ask {
             Some(Ask::Want(want)) => Some(want),
             _ => None,
@@ -825,6 +828,50 @@ mod tests {
         assert_eq!(ask_at(&off, [0.5, 1.5], ASK_PERIOD), want);
         // Current, centred figures need no ask.
         assert_eq!(ask_at(&queried([0.0, 2.0]), [0.0, 1.0], 10.0), None);
+    }
+
+    #[test]
+    fn a_pane_waits_for_the_request_from_the_graph_strip() {
+        struct State(SteelVal);
+        impl TreeState for State {
+            fn state_id(&self) -> Option<egui::Id> {
+                Some(egui::Id::new("graph"))
+            }
+
+            fn value_at(&self, _: &[usize]) -> Result<Option<SteelVal>, steel::SteelErr> {
+                Ok(Some(self.0.clone()))
+            }
+
+            fn set_value_at(&mut self, _: &[usize], val: SteelVal) -> Result<(), steel::SteelErr> {
+                self.0 = val;
+                Ok(())
+            }
+        }
+
+        let mut state = State(SteelVal::Void);
+        let input = egui::RawInput {
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = egui::Context::default().run_ui(input, |ui| {
+            for compact in [true, false] {
+                let elem = gantz_ui::Timeline {
+                    compact,
+                    view: Some(At(vec!["view".into()])),
+                    ..Default::default()
+                };
+                let source = Source {
+                    path: vec![1],
+                    elem: &elem,
+                    name: String::new(),
+                };
+                let size = egui::vec2(600.0, 100.0);
+                let shown = show_sources(&[source], egui::Id::new(compact), size, &mut state, ui);
+                assert!(shown.pulls.is_empty());
+                let view = super::super::state_at(&state.0, &["view".into()]).unwrap();
+                assert!(Sync::read(&view).asked);
+            }
+        });
     }
 
     #[test]
