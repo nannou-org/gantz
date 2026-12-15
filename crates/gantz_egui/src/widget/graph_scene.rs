@@ -1352,13 +1352,12 @@ fn edges(
 ) {
     // Track whether any edge has a context menu open this frame.
     let mut any_context_menu_open = false;
-    // Deferred edge deletes. The loop snapshots edge indices, but `remove_edge`
-    // swap-removes, so deleting mid-loop would invalidate a later snapshot index.
     let mut to_delete: Vec<EdgeIndex> = Vec::new();
 
-    for e in graph.edge_indices().collect::<Vec<_>>() {
-        let (na, nb) = graph.edge_endpoints(e).unwrap();
-        let edge = *graph.edge_weight(e).unwrap();
+    for edge in graph.edge_references() {
+        let e = edge.id();
+        let (na, nb) = (edge.source(), edge.target());
+        let edge = edge.weight();
         let (input, output) = (edge.input.0.into(), edge.output.0.into());
         let a = egui_graph::NodeId::from_u64(na.index() as u64);
         let b = egui_graph::NodeId::from_u64(nb.index() as u64);
@@ -1403,7 +1402,6 @@ fn edges(
                 state.interaction.edge_context_menu_pos = Some(response.closest_point());
             }
         }
-        let mut delete_edge = false;
         response.context_menu(|ui| {
             if ui.button("inspect").clicked() {
                 if let Some(pos) = state.interaction.edge_context_menu_pos.take() {
@@ -1412,18 +1410,10 @@ fn edges(
                 ui.close();
             }
             if ui.button("delete").clicked() {
-                delete_edge = true;
+                to_delete.push(e);
                 ui.close();
             }
         });
-        // Apply the deletion after the closure releases its borrows. Same effect
-        // as the keyboard `deleted()` path above. `changed` propagates to the
-        // head's commit so it persists and joins the undo chain.
-        if delete_edge {
-            graph.remove_edge(e);
-            state.interaction.selection.edges.remove(&e);
-            *changed = true;
-        }
     }
 
     // Apply deferred edge deletes. `remove_edge` swap-removes, so the former
@@ -1683,6 +1673,103 @@ fn toast_unattributed(ctx: &egui::Context, id: egui::Id, messages: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::{diagnostic_node_at_level, wrap_stripes};
+
+    #[test]
+    fn deleting_the_first_edge_from_its_menu_remaps_the_selected_last_edge() {
+        use egui::{Event, Modifiers, PointerButton, pos2};
+        use egui_graph::{NodeId, edge::EdgeShape, node::Node};
+
+        let mut graph = gantz_ca::DataGraph::default();
+        let mut view = egui_graph::View::default();
+        let nodes = [80.0, 240.0, 400.0].map(|y| {
+            let n = graph.add_node(crate::test_node::expr("1"));
+            view.layout
+                .insert(NodeId::from_u64(n.index() as u64), pos2(160.0, y));
+            n
+        });
+        let [a, b, c] = nodes;
+        let first = graph.add_edge(a, b, (0, 0).into());
+        let last = graph.add_edge(b, c, (0, 0).into());
+        let mut state = super::GraphSceneState::default();
+        state.interaction.selection.edges.insert(last);
+        let ctx = egui::Context::default();
+        let mut changed = false;
+        let mut pass = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(480.0, 480.0))),
+                events,
+                modifiers: Modifiers::CTRL,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                view.scene_rect = ui.available_rect_before_wrap();
+                egui_graph::Graph::new("menu").show(&mut view, ui, |ui, show| {
+                    show.nodes(ui, |nctx, ui| {
+                        for n in nodes {
+                            Node::from_id(NodeId::from_u64(n.index() as u64))
+                                .inputs(1)
+                                .outputs(1)
+                                .flow(egui::Direction::TopDown)
+                                .show(nctx, ui, |node| node.framed(|ui, _| ui.label("x")));
+                        }
+                    })
+                    .edges(ui, |ectx, ui| {
+                        super::edges(
+                            &mut graph,
+                            ectx,
+                            &mut state,
+                            &mut vec![],
+                            &mut changed,
+                            None,
+                            EdgeShape::DEFAULT,
+                            ui,
+                        );
+                    });
+                });
+            })
+        };
+        pass(vec![]);
+        let frame = pass(vec![]);
+        let edge = frame
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Path(path) if path.visual_bounding_rect().height() > 100.0 => {
+                    Some(path.points[path.points.len() / 2])
+                }
+                _ => None,
+            })
+            .expect("first edge");
+        // Hold Ctrl to keep the last edge selected during the menu click.
+        let mut click = |pos, button| {
+            pass(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                pass(vec![Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::CTRL,
+                }]);
+            }
+            pass(vec![])
+        };
+        let popup = click(edge, PointerButton::Secondary);
+        let delete = popup
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "delete" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("edge delete button");
+        click(delete, PointerButton::Primary);
+        assert!(changed);
+        assert_eq!(graph.edge_count(), 1);
+        assert_eq!(graph.edge_endpoints(first), Some((b, c)));
+        assert_eq!(state.interaction.selection.edges, [first].into());
+    }
 
     #[test]
     fn wrap_stripes_space_and_span() {
