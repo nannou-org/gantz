@@ -46,6 +46,9 @@ pub enum Pane {
     /// Globally relevant configuration grouped into subtabs.
     Settings,
     Steel,
+    /// The tracks of every timeline node of the focused head, on one time
+    /// axis, as one group per node.
+    Timeline,
     VmPerf,
 }
 
@@ -184,6 +187,7 @@ where
         Pane::Steel => with_head("steel"),
         Pane::GuiPreview => with_head("gui preview"),
         Pane::GuiTree => with_head("gui tree"),
+        Pane::Timeline => with_head("timeline"),
         Pane::VmPerf => with_head("vm perf"),
     }
 }
@@ -618,6 +622,7 @@ pub(super) fn impose_fixed_sizes(
         || state.view_toggles.steel
         || state.view_toggles.gui_preview
         || state.view_toggles.gui_tree
+        || state.view_toggles.timeline
     {
         if let Some(split) = tray_split(tree) {
             impose_split(tree, &split, state.tray_height, area.height(), gap);
@@ -934,6 +939,7 @@ pub(super) fn set_pane_visible(view: &mut ViewToggles, pane: &Pane, visible: boo
         Pane::Steel => view.steel = visible,
         Pane::GuiPreview => view.gui_preview = visible,
         Pane::GuiTree => view.gui_tree = visible,
+        Pane::Timeline => view.timeline = visible,
         // No visibility toggle. The scene is always visible and node views
         // are closable.
         Pane::GraphScene | Pane::Graph(_) | Pane::NodeView(_) => {}
@@ -956,6 +962,7 @@ pub(super) fn pane_is_visible(view: &ViewToggles, pane: &Pane) -> bool {
         Pane::Steel => view.steel,
         Pane::GuiPreview => view.gui_preview,
         Pane::GuiTree => view.gui_tree,
+        Pane::Timeline => view.timeline,
         Pane::GraphScene | Pane::Graph(_) | Pane::NodeView(_) => true,
     }
 }
@@ -990,6 +997,7 @@ pub(super) fn set_tile_visibility(tree: &mut egui_tiles::Tree<Pane>, view: &View
                 Pane::Steel => tools && view.steel,
                 Pane::GuiPreview => tools && view.gui_preview,
                 Pane::GuiTree => tools && view.gui_tree,
+                Pane::Timeline => tools && view.timeline,
                 // Always visible. A node view is removed by closing, not hiding.
                 Pane::Graph(_) | Pane::NodeView(_) => true,
             };

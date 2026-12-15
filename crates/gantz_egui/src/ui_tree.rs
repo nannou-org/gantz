@@ -57,6 +57,12 @@ pub mod timeline;
 /// The node state that a tree's bound controls read and write. See the
 /// module docs.
 pub trait TreeState {
+    /// An identity shared by views of the same node states. Without one,
+    /// each view tracks its own evaluation requests.
+    fn state_id(&self) -> Option<egui::Id> {
+        None
+    }
+
     /// The state at `path`, if any.
     fn value_at(&self, path: &[node::Id]) -> Result<Option<SteelVal>, SteelErr>;
 
@@ -1091,10 +1097,8 @@ impl Walk<'_> {
         self.merge(r);
     }
 
-    /// Render the tracks in bound state on one time axis. A pan or a zoom
-    /// writes the visible cycles to the view map of the bound state, and the
-    /// element asks the bound node for figures there. See
-    /// [`gantz_ui::Timeline`].
+    /// Render the tracks in bound state on one time axis. See
+    /// [`timeline::show_sources`].
     fn timeline(
         &mut self,
         t: &gantz_ui::Timeline,
@@ -1107,85 +1111,18 @@ impl Walk<'_> {
             self.merge(r);
             return;
         };
-        let path = self.resolve(bind);
-        let state = ctx.value_at(&path).ok().flatten();
-        let keyed = |keys: &Option<At>| match (keys, &state) {
-            (Some(at), Some(state)) => state_at(state, &at.0),
-            _ => None,
-        };
-        let tracks = match &t.at {
-            Some(_) => keyed(&t.at),
-            None => state.clone(),
-        };
-        let figs = match tracks {
-            Some(val) => gantz_ui::decode_figures(&gantz_ui::codec::steel::lower(&val)),
-            None => gantz_ui::Figures::default(),
-        };
-        let sync = keyed(&t.view)
-            .map(|view| timeline::Sync::read(&view))
-            .unwrap_or_default();
-        let fitted = || figs.panels.first().and_then(|panel| panel.x);
-        let view = sync.cycles.or_else(fitted).unwrap_or([0.0, 1.0]);
-        let params = timeline::Params {
-            beats: t.beats.unwrap_or(4),
-            compact: t.compact,
-            follow: sync.follow,
+        let source = timeline::Source {
+            path: self.resolve(bind),
+            elem: t,
+            name: t.name.clone().unwrap_or_default(),
         };
         let size = egui::vec2(
             t.w.unwrap_or_else(|| ui.available_width()),
             t.h.unwrap_or_else(|| ui.available_height()),
         );
-        let playhead_state = sync
-            .playhead
-            .as_ref()
-            .and_then(|path| ctx.value_at(path).ok().flatten());
-        let group = timeline::Group {
-            name: "",
-            panels: &figs.panels,
-            playhead: playhead_state.as_ref().and_then(timeline::playhead_cycle),
-        };
-        let shown = timeline::timeline_body(&[group], view, params, id, size, ui);
+        let shown = timeline::show_sources(&[source], id, size, ctx, ui);
         self.merge(shown.response);
-        if let (Some(&(_, cycle)), Some(playhead), Some(state)) =
-            (shown.seeks.first(), &sync.playhead, &playhead_state)
-        {
-            let sought = timeline::with_playhead_cycle(state, cycle);
-            self.emit_set(ctx, playhead, sought, false);
-        }
-        let Some(At(keys)) = &t.view else {
-            return;
-        };
-        let ask = timeline::ask(&sync, shown.view.unwrap_or(view), id, ui);
-        let want = match ask {
-            Some(timeline::Ask::Want(want)) => Some(want),
-            _ => None,
-        };
-        // The view map with each of its entries that changed, within the
-        // rest of the state.
-        let cycles = |[start, end]: [f64; 2]| {
-            SteelVal::ListV(vec![SteelVal::NumV(start), SteelVal::NumV(end)].into())
-        };
-        let pull = sync.pull && t.pull;
-        let entries = [
-            ("cycles", shown.view.map(cycles)),
-            ("want", want.map(cycles)),
-            ("follow", shown.follow.map(SteelVal::BoolV)),
-            ("pull", sync.pull.then_some(SteelVal::BoolV(false))),
-            // The pull evaluation writes the path again when the node still
-            // has a playhead.
-            ("playhead", pull.then_some(SteelVal::BoolV(false))),
-        ];
-        let next = entries.into_iter().fold(None, |next, (name, val)| {
-            let Some(val) = val else {
-                return next;
-            };
-            let at: Vec<String> = keys.iter().cloned().chain([name.to_string()]).collect();
-            Some(with_state_at(next.as_ref().or(state.as_ref()), &at, val))
-        });
-        if let Some(next) = next {
-            self.emit_set(ctx, &path, next, false);
-        }
-        if (ask == Some(timeline::Ask::Pull) || pull) && t.pull {
+        for path in shown.pulls {
             self.emit_pull(&path);
         }
     }
@@ -1303,6 +1240,10 @@ impl Walk<'_> {
 }
 
 impl TreeState for NodeCtx<'_> {
+    fn state_id(&self) -> Option<egui::Id> {
+        Some(egui::Id::new(self.vm().engine_id()))
+    }
+
     fn value_at(&self, path: &[node::Id]) -> Result<Option<SteelVal>, SteelErr> {
         self.extract_value_at(path)
     }

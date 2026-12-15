@@ -69,6 +69,8 @@ pub fn panes_config(view: &mut ViewToggles, ext: &[super::ExtPaneEntry], ui: &mu
         .on_hover_text("The focused graph's GUI, rendered live from its gui marker.");
     ui.checkbox(&mut view.gui_tree, "gui tree")
         .on_hover_text("The stored gui marker tree as scheme text, with decode warnings.");
+    ui.checkbox(&mut view.timeline, "timeline")
+        .on_hover_text("The tracks of every timeline node of the focused graph, on one time axis.");
     for entry in ext {
         let on = view.ext.entry(entry.key.clone()).or_insert(false);
         ui.checkbox(on, entry.title.to_lowercase())

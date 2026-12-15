@@ -11,10 +11,14 @@
 //! several groups draws a row with the name of each group above its tracks,
 //! and each playhead over the tracks of its group.
 
+use super::TreeState;
 use super::canvas::panel_body;
 use super::plot::{PlotFrame, stacked};
+use crate::node;
 use egui_timeline as tl;
+use gantz_ui::At;
 use gantz_ui::figure::{Figure, Panel};
+use std::sync::Arc;
 use steel::SteelVal;
 
 /// How a timeline draws.
@@ -69,6 +73,9 @@ pub(crate) struct Sync {
     pub playhead: Option<Vec<usize>>,
     /// Whether the view keeps the playhead visible.
     pub follow: bool,
+    /// The revision of the figures in the state. The node changes it
+    /// whenever it stores new figures.
+    pub rev: Option<i64>,
 }
 
 /// What the element does to keep the figures current.
@@ -87,6 +94,47 @@ struct Asked {
     at: f64,
     /// Whether a pull evaluation followed the ask.
     pulled: bool,
+}
+
+/// One `timeline` element and the node that it binds, as one group of a
+/// timeline.
+pub struct Source<'a> {
+    /// The path that the bind of the element resolves to.
+    pub path: Vec<node::Id>,
+    /// The element.
+    pub elem: &'a gantz_ui::Timeline,
+    /// The name of the group.
+    pub name: String,
+}
+
+/// The outcome of one frame of the timeline of some sources.
+pub struct SourcesShown {
+    pub response: egui::Response,
+    /// The paths of the nodes to queue a pull evaluation at.
+    pub pulls: Vec<Vec<node::Id>>,
+}
+
+/// What a timeline reads of one source.
+struct Read {
+    /// The state of the bound node.
+    state: Option<SteelVal>,
+    /// The tracks of the source.
+    figs: Arc<gantz_ui::Figures>,
+    /// The view map of the source.
+    sync: Sync,
+    /// The state of the playhead node of the source.
+    playhead: Option<SteelVal>,
+}
+
+/// The figures of a source as a timeline last decoded them, in egui temp
+/// memory.
+#[derive(Clone)]
+struct Decoded {
+    /// The revision of the figures. See [`Sync::rev`].
+    rev: i64,
+    /// The frame that last drew the figures.
+    frame: u64,
+    figs: Arc<gantz_ui::Figures>,
 }
 
 /// The seconds between the asks of an element whose figures cover the
@@ -143,6 +191,42 @@ impl Sync {
             pull: flag("pull"),
             playhead: at("playhead").as_ref().and_then(node_path),
             follow: flag("follow"),
+            rev: match at("rev") {
+                Some(SteelVal::IntV(rev)) => i64::try_from(rev).ok(),
+                _ => None,
+            },
+        }
+    }
+}
+
+impl Read {
+    /// What the timeline with the id `id` reads of `source`.
+    fn new(source: &Source<'_>, id: egui::Id, ctx: &dyn TreeState, ui: &egui::Ui) -> Self {
+        let state = ctx.value_at(&source.path).ok().flatten();
+        let keyed = |keys: &Option<At>| match (keys, &state) {
+            (Some(at), Some(state)) => super::state_at(state, &at.0),
+            _ => None,
+        };
+        let tracks = match &source.elem.at {
+            Some(_) => keyed(&source.elem.at),
+            None => state.clone(),
+        };
+        let sync = keyed(&source.elem.view)
+            .map(|view| Sync::read(&view))
+            .unwrap_or_default();
+        let figs = match tracks {
+            Some(val) => figures(&val, sync.rev, id, ui),
+            None => Arc::default(),
+        };
+        let playhead = sync
+            .playhead
+            .as_ref()
+            .and_then(|path| ctx.value_at(path).ok().flatten());
+        Read {
+            state,
+            figs,
+            sync,
+            playhead,
         }
     }
 }
@@ -174,6 +258,157 @@ pub(crate) fn with_playhead_cycle(state: &SteelVal, cycle: f64) -> SteelVal {
     match state {
         SteelVal::HashMapV(_) => super::with_state_at(Some(state), &[CYCLE.to_string()], cycle),
         _ => cycle,
+    }
+}
+
+/// The figures that the state value `val` lists, for the element with the
+/// id `id`.
+///
+/// The decode of the figures is most of the cost of a frame of a timeline.
+/// With `rev`, the revision of the figures in the view map, the figures are
+/// decoded again only when the revision is not that of the last frame. An
+/// element that the last frame did not draw decodes them again, as it has
+/// not seen the revisions since.
+fn figures(
+    val: &SteelVal,
+    rev: Option<i64>,
+    id: egui::Id,
+    ui: &egui::Ui,
+) -> Arc<gantz_ui::Figures> {
+    let id = id.with("figures");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let cached: Option<Decoded> = ui.data(|d| d.get_temp(id));
+    let current = cached.filter(|cached| Some(cached.rev) == rev && cached.frame + 1 >= frame);
+    let figs = match current {
+        Some(cached) => cached.figs,
+        None => Arc::new(gantz_ui::decode_figures(&gantz_ui::codec::steel::lower(
+            val,
+        ))),
+    };
+    if let Some(rev) = rev {
+        let decoded = Decoded {
+            rev,
+            frame,
+            figs: figs.clone(),
+        };
+        ui.data_mut(|d| d.insert_temp(id, decoded));
+    }
+    figs
+}
+
+/// Show the tracks of `sources` as one timeline, with one group per source.
+/// The timeline takes its look and its visible cycles from the first source,
+/// and only the first source follows its playhead.
+///
+/// A pan or a zoom writes the visible cycles to the view map of every
+/// source, and the timeline asks each bound node for figures there. A seek
+/// writes the state of the playhead node of its group. See
+/// [`gantz_ui::Timeline`].
+pub fn show_sources(
+    sources: &[Source<'_>],
+    id: egui::Id,
+    size: egui::Vec2,
+    ctx: &mut dyn TreeState,
+    ui: &mut egui::Ui,
+) -> SourcesShown {
+    // Revisions are local to a node. Removing a group can shift the other
+    // groups up, and a graph removal can also reuse a node index.
+    let source_id = |source: &Source<'_>| id.with((sources.len(), &source.path));
+    let reads: Vec<Read> = sources
+        .iter()
+        .map(|source| Read::new(source, source_id(source), ctx, ui))
+        .collect();
+    let (Some(first), Some(lead)) = (sources.first(), reads.first()) else {
+        let (_, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        return SourcesShown {
+            response,
+            pulls: vec![],
+        };
+    };
+    let fitted = || lead.figs.panels.first().and_then(|panel| panel.x);
+    let view = lead.sync.cycles.or_else(fitted).unwrap_or([0.0, 1.0]);
+    let params = Params {
+        beats: first.elem.beats.unwrap_or(4),
+        compact: first.elem.compact,
+        follow: lead.sync.follow,
+    };
+    let groups: Vec<Group<'_>> = sources
+        .iter()
+        .zip(&reads)
+        .map(|(source, read)| Group {
+            name: &source.name,
+            panels: &read.figs.panels,
+            playhead: read.playhead.as_ref().and_then(playhead_cycle),
+        })
+        .collect();
+    let shown = timeline_body(&groups, view, params, id, size, ui);
+
+    // The graph strip and the pane can both see the same pending request.
+    let state_id = ctx.state_id().unwrap_or(id);
+    let mut set = |path: &[node::Id], val: SteelVal| {
+        if let Err(e) = ctx.set_value_at(path, val) {
+            log::warn!("failed to write the state of a timeline at {path:?}: {e}");
+        }
+    };
+    for &(g, cycle) in &shown.seeks {
+        if let (Some(path), Some(state)) = (&reads[g].sync.playhead, &reads[g].playhead) {
+            set(path, with_playhead_cycle(state, cycle));
+        }
+    }
+    let cycles = shown.view.unwrap_or(view);
+    let span = |[start, end]: [f64; 2]| {
+        SteelVal::ListV(vec![SteelVal::NumV(start), SteelVal::NumV(end)].into())
+    };
+    let mut pulls = vec![];
+    for (g, (source, read)) in sources.iter().zip(&reads).enumerate() {
+        let Some(At(keys)) = &source.elem.view else {
+            continue;
+        };
+        let request = state_id.with((&source.path, keys));
+        let ask = ask(&read.sync, cycles, request, ui);
+        let want = match ask {
+            Some(Ask::Want(want)) => Some(want),
+            _ => None,
+        };
+        // Every source shows the cycles of the first, and only the first
+        // follows its playhead. A source that followed a playhead of its own
+        // would turn its page away from those cycles on every frame.
+        let apart = g > 0 && read.sync.cycles != Some(cycles);
+        let moved = shown.view.or(apart.then_some(cycles));
+        let follow = match g {
+            0 => shown.follow,
+            _ => read.sync.follow.then_some(false),
+        };
+        let pull = read.sync.pull && source.elem.pull;
+        // The view map with each of its entries that changed, within the
+        // rest of the state.
+        let entries = [
+            ("cycles", moved.map(span)),
+            ("want", want.map(span)),
+            ("follow", follow.map(SteelVal::BoolV)),
+            ("pull", read.sync.pull.then_some(SteelVal::BoolV(false))),
+            // The pull evaluation writes the path again when the node still
+            // has a playhead.
+            ("playhead", pull.then_some(SteelVal::BoolV(false))),
+        ];
+        let next = entries.into_iter().fold(None, |next, (name, val)| {
+            let Some(val) = val else {
+                return next;
+            };
+            let at: Vec<String> = keys.iter().cloned().chain([name.to_string()]).collect();
+            let state = next.as_ref().or(read.state.as_ref());
+            Some(super::with_state_at(state, &at, val))
+        });
+        if let Some(next) = next {
+            set(&source.path, next);
+        }
+        if (ask == Some(Ask::Pull) || pull) && source.elem.pull {
+            pulls.push(source.path.clone());
+        }
+    }
+    SourcesShown {
+        response: shown.response,
+        pulls,
     }
 }
 
@@ -361,7 +596,7 @@ fn full(
                     if titled {
                         tracks
                             .next(ui)
-                            .header(|ui| header(ui, group.name, None))
+                            .header(|ui| header(ui, egui::RichText::new(group.name).strong(), None))
                             .show(|timeline, ui| {
                                 let size = egui::vec2(timeline.full_rect.width(), GROUP_H);
                                 let (cell, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -373,7 +608,7 @@ fn full(
                         let value = group.playhead.and_then(|at| value_at(panel, at));
                         tracks
                             .next(ui)
-                            .header(|ui| header(ui, name, value.as_deref()))
+                            .header(|ui| header(ui, egui::RichText::new(name), value.as_deref()))
                             .show(|timeline, ui| {
                                 let size = egui::vec2(timeline.full_rect.width(), TRACK_H);
                                 let id = id.with(track);
@@ -431,7 +666,7 @@ fn cycles(axis: &tl::TimeAxis, cycle_ticks: f64, width: f64) -> [f64; 2] {
 
 /// The header of a row: its name, and under it the value of the track at
 /// the playhead, if any.
-fn header(ui: &mut egui::Ui, name: &str, value: Option<&str>) {
+fn header(ui: &mut egui::Ui, name: egui::RichText, value: Option<&str>) {
     let line = |ui: &mut egui::Ui, text: egui::RichText| {
         ui.horizontal(|ui| {
             ui.add_space(HEADER_INSET);
@@ -439,7 +674,7 @@ fn header(ui: &mut egui::Ui, name: &str, value: Option<&str>) {
         });
     };
     ui.add_space(HEADER_INSET);
-    line(ui, egui::RichText::new(name));
+    line(ui, name);
     if let Some(value) = value {
         line(ui, egui::RichText::new(value).small().weak());
     }
@@ -596,6 +831,50 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_waits_for_the_request_from_the_graph_strip() {
+        struct State(SteelVal);
+        impl TreeState for State {
+            fn state_id(&self) -> Option<egui::Id> {
+                Some(egui::Id::new("graph"))
+            }
+
+            fn value_at(&self, _: &[usize]) -> Result<Option<SteelVal>, steel::SteelErr> {
+                Ok(Some(self.0.clone()))
+            }
+
+            fn set_value_at(&mut self, _: &[usize], val: SteelVal) -> Result<(), steel::SteelErr> {
+                self.0 = val;
+                Ok(())
+            }
+        }
+
+        let mut state = State(SteelVal::Void);
+        let input = egui::RawInput {
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = egui::Context::default().run_ui(input, |ui| {
+            for compact in [true, false] {
+                let elem = gantz_ui::Timeline {
+                    compact,
+                    view: Some(At(vec!["view".into()])),
+                    ..Default::default()
+                };
+                let source = Source {
+                    path: vec![1],
+                    elem: &elem,
+                    name: String::new(),
+                };
+                let size = egui::vec2(600.0, 100.0);
+                let shown = show_sources(&[source], egui::Id::new(compact), size, &mut state, ui);
+                assert!(shown.pulls.is_empty());
+                let view = super::super::state_at(&state.0, &["view".into()]).unwrap();
+                assert!(Sync::read(&view).asked);
+            }
+        });
+    }
+
+    #[test]
     fn an_ask_that_nothing_serves_pulls_once() {
         let waiting = Sync {
             asked: true,
@@ -679,5 +958,83 @@ mod tests {
         let number = with_playhead_cycle(&SteelVal::NumV(1.0), 2.0);
         assert_eq!(playhead_cycle(&number), Some(2.0));
         assert_eq!(playhead_cycle(&SteelVal::Void), None);
+    }
+
+    /// One frame of a timeline of `groups` over cycles 0 to 4, in a window
+    /// 800 points wide, with the pointer events `events`.
+    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, groups: &[Group<'_>]) -> Shown {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..egui::RawInput::default()
+        };
+        let params = Params {
+            beats: 4,
+            compact: false,
+            follow: false,
+        };
+        let mut shown = None;
+        let _ = ctx.run_ui(input, |ui| {
+            let id = egui::Id::new("timeline");
+            let size = ui.available_size();
+            shown = Some(timeline_body(groups, [0.0, 4.0], params, id, size, ui));
+        });
+        shown.expect("the frame ran")
+    }
+
+    /// The seeks of a press at `from` that drags to the x of `to`.
+    fn drag(groups: &[Group<'_>], from: egui::Pos2, to: f32) -> Vec<(usize, f64)> {
+        let ctx = egui::Context::default();
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        frame(&ctx, vec![], groups);
+        frame(
+            &ctx,
+            vec![egui::Event::PointerMoved(from), button(from, true)],
+            groups,
+        );
+        let to = egui::pos2(to, from.y);
+        frame(&ctx, vec![egui::Event::PointerMoved(to)], groups).seeks
+    }
+
+    #[test]
+    fn a_drag_of_a_playhead_seeks_its_group_and_the_ruler_seeks_every_group() {
+        let panels = [Panel::default()];
+        let group = |name: &'static str, playhead: f64| Group {
+            name,
+            panels: &panels,
+            playhead: Some(playhead),
+        };
+        let groups = [group("a", 1.0), group("b", 2.0)];
+        // The x of a cycle, in a timeline 800 points wide.
+        let x = |cycle: f32| HEADER_W + cycle / 4.0 * (800.0 - HEADER_W);
+        let near = |seek: f64, cycle: f64| (seek - cycle).abs() < 0.01;
+        // A drag on the ruler seeks both groups to the cycle of the pointer.
+        let seeks = drag(&groups, egui::pos2(x(2.5), 10.0), x(3.0));
+        assert_eq!(seeks.len(), 2);
+        assert!(seeks.iter().all(|&(_, seek)| near(seek, 3.0)), "{seeks:?}");
+        // A drag of a playhead, at any height that it covers, seeks its own
+        // group alone. Each playhead covers only the rows of its group.
+        let dragged = |cycle: f32| -> Vec<Vec<(usize, f64)>> {
+            (30..300)
+                .step_by(6)
+                .map(|y| drag(&groups, egui::pos2(x(cycle), y as f32), x(3.5)))
+                .filter(|seeks| !seeks.is_empty())
+                .collect()
+        };
+        let (a, b) = (dragged(1.0), dragged(2.0));
+        assert!(!a.is_empty() && !b.is_empty());
+        let only = |seeks: &[Vec<(usize, f64)>], g: usize| {
+            seeks
+                .iter()
+                .all(|s| matches!(s.as_slice(), &[(group, seek)] if group == g && near(seek, 3.5)))
+        };
+        assert!(only(&a, 0), "{a:?}");
+        assert!(only(&b, 1), "{b:?}");
     }
 }

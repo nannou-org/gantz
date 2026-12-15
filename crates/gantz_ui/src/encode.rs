@@ -205,6 +205,7 @@ pub fn encode(elem: &Element) -> Datum {
             push_bind(&mut attrs, &e.bind);
             push_at(&mut attrs, &e.at);
             push_keys(&mut attrs, "view", &e.view);
+            push_string(&mut attrs, "name", &e.name);
             push_int(&mut attrs, "beats", e.beats.map(i64::from));
             push_bool(&mut attrs, "compact", e.compact, false);
             push_bool(&mut attrs, "pull", e.pull, true);
@@ -729,6 +730,7 @@ mod tests {
             bind: Some(BindPath(vec![])),
             at: Some(At(vec!["figures".into()])),
             view: Some(At(vec!["view".into()])),
+            name: Some("drums".into()),
             beats: Some(3),
             compact: true,
             pull: false,

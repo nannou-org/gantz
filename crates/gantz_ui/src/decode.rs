@@ -535,6 +535,7 @@ fn elem(ctx: &mut Ctx, path: &mut Vec<usize>, depth: usize, expr: Datum) -> Elem
             let bind = a.bind();
             let at = a.at();
             let view = a.take("view", "a list of keys", as_texts).map(At);
+            let name = a.string("name");
             let beats = a.take("beats", "a positive integer", as_cols);
             let compact = a.bool_or("compact", false);
             let pull = a.bool_or("pull", true);
@@ -547,6 +548,7 @@ fn elem(ctx: &mut Ctx, path: &mut Vec<usize>, depth: usize, expr: Datum) -> Elem
                 bind,
                 at,
                 view,
+                name,
                 beats,
                 compact,
                 pull,

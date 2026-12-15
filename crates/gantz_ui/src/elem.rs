@@ -585,6 +585,9 @@ pub struct Canvas {
 ///   them when it stores the figures of `want`, and it clears `want`.
 /// - `stale` is the flag that the node sets when it runs and `want` is
 ///   clear, as its figures may then be out of date.
+/// - `rev` is the revision of the figures, an integer that the node changes
+///   whenever it stores new figures. The element decodes the figures again
+///   only when it changes.
 /// - `pull` is the flag that the node sets to have the element queue one
 ///   pull evaluation at the node. The element clears it, and `playhead`
 ///   with it.
@@ -616,6 +619,9 @@ pub struct Timeline {
     pub at: Option<At>,
     /// The keys of the view map within the bound state. See [`At`].
     pub view: Option<At>,
+    /// The name of the tracks as a group, for a host that shows the tracks
+    /// of several timelines together.
+    pub name: Option<String>,
     /// The beats that the grid divides each cycle into. Four when absent.
     pub beats: Option<u32>,
     /// Whether the tracks draw as thin rows with no ruler and no names, and
@@ -956,6 +962,7 @@ impl Default for Timeline {
             bind: None,
             at: None,
             view: None,
+            name: None,
             beats: None,
             compact: false,
             pull: true,
