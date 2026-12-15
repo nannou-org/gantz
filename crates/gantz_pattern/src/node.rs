@@ -482,6 +482,10 @@ pub fn builtins() -> Vec<gantz_core::Builtin> {
             crate::plot::KEYWORD,
             gantz_nodedef::node_data(&crate::Pplot::default()),
         ),
+        builtin(
+            crate::timeline::KEYWORD,
+            gantz_nodedef::node_data(&crate::Ptimeline::default()),
+        ),
     ]
 }
 

@@ -1,16 +1,18 @@
 //! `.gantz` keyword sugar for the pattern node set.
 //!
 //! [`PatternSugar`] provides `(pat.mini "notation")`, the keyed nodes such as
-//! `(pat.key "key")`, `(sched.split "key" n)` and `(pat.plot <keyword>...)`. Compose it with the
+//! `(pat.key "key")`, `(sched.split "key" n)`, `(pat.plot <keyword>...)` and
+//! `(pat.timeline <keyword>...)`. Compose it with the
 //! other crates' sugars via [`gantz_format::Sugars`]. The keywords from
 //! before the `pat.` namespace, `pmini` and `pplot`, still read.
 
 use crate::plot as pplot;
-use crate::{Pget, Pkey, Plensecs, Pmini, Pplot, SchedGate, SchedPick, SchedSplit};
+use crate::timeline as ptimeline;
+use crate::{Pget, Pkey, Plensecs, Pmini, Pplot, Ptimeline, SchedGate, SchedPick, SchedSplit};
 use gantz_format::{Datum, FormatError, Sugar, SugarArgs, node_datum};
 use gantz_nodedef::NodeDef;
 
-/// Keyword sugar for [`Pmini`], the keyed nodes and [`Pplot`].
+/// Keyword sugar for [`Pmini`], the keyed nodes, [`Pplot`] and [`Ptimeline`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PatternSugar;
 
@@ -67,6 +69,7 @@ impl Sugar for PatternSugar {
                 Ok(Some(split_datum(args.str_at(0), n)))
             }
             pplot::KEYWORD | pplot::OLD_KEYWORD => pplot::read_spec(args).map(Some),
+            ptimeline::KEYWORD => ptimeline::read_spec(args).map(Some),
             head => Ok(keyed_tag(head).map(|tag| key_datum(tag, args.str_at(0)))),
         }
     }
@@ -79,6 +82,7 @@ impl Sugar for PatternSugar {
             )),
             SPLIT => Some(split_datum(None, SPLIT_DEFAULT)),
             pplot::KEYWORD | pplot::OLD_KEYWORD => pplot::read_bare(),
+            ptimeline::KEYWORD => ptimeline::read_bare(),
             keyword => keyed_tag(keyword).map(|tag| key_datum(tag, None)),
         }
     }
@@ -99,6 +103,9 @@ impl Sugar for PatternSugar {
         if tag == Pplot::TAG {
             return pplot::write_spec(node);
         }
+        if tag == Ptimeline::TAG {
+            return ptimeline::write_spec(node);
+        }
         None
     }
 
@@ -114,6 +121,9 @@ impl Sugar for PatternSugar {
         }
         if tag == Pplot::TAG {
             return Some(pplot::KEYWORD);
+        }
+        if tag == Ptimeline::TAG {
+            return Some(ptimeline::KEYWORD);
         }
         None
     }

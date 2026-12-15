@@ -137,6 +137,8 @@ pub struct View {
     pub outputs: Vec<SocketDoc>,
     /// The body of the node. Without one, the host shows the name.
     pub body: Option<gantz_ui::Element>,
+    /// The tree that a pane of the node shows. The body when absent.
+    pub pane: Option<gantz_ui::Element>,
     /// How the body resizes, if it does.
     pub resize: Option<Resize>,
     /// The rows of the table of the node inspector.
@@ -146,7 +148,7 @@ pub struct View {
     /// Whether the inspector leaves out the raw state of the node, for a node
     /// whose rows show its state better.
     pub hide_state: bool,
-    /// Whether the body fills the pane of the node edge to edge.
+    /// Whether the tree of a pane of the node fills it edge to edge.
     pub fill: bool,
     /// The items of the context menu of the node.
     pub menu: Vec<MenuItem>,

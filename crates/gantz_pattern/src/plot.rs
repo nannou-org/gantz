@@ -64,7 +64,7 @@ enum Res {
 
 /// How the channels of map and list values are laid out.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
-enum ValueLayout {
+pub(crate) enum ValueLayout {
     /// Every channel in one plot.
     #[default]
     Stack,
@@ -74,11 +74,11 @@ enum ValueLayout {
 
 /// A colour for the channel whose key text matches `key`.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-struct KeyColor {
+pub(crate) struct KeyColor {
     /// A map key's text, or a list index in decimal.
-    key: String,
+    pub(crate) key: String,
     /// The channel colour.
-    color: [u8; 4],
+    pub(crate) color: [u8; 4],
 }
 
 /// The body appearance of a plot.
@@ -150,12 +150,12 @@ struct PlotData {
 
 /// How the figures of a plot draw, as `pat/plot-figures` reads it.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Conf {
-    layout: ValueLayout,
-    color: Option<String>,
-    key_colors: Vec<(String, String)>,
-    y_min: Option<f64>,
-    y_max: Option<f64>,
+pub(crate) struct Conf {
+    pub(crate) layout: ValueLayout,
+    pub(crate) color: Option<String>,
+    pub(crate) key_colors: Vec<(String, String)>,
+    pub(crate) y_min: Option<f64>,
+    pub(crate) y_max: Option<f64>,
 }
 
 /// The keyword of the plot node, also its name in the palette.
@@ -177,11 +177,11 @@ const EDGE_PAD: f64 = 4.0;
 /// The fraction of a lane's height left as a gap above and below its boxes.
 const LANE_GAP: f64 = 0.1;
 /// The step of the grid that span bounds snap to, in cycles.
-const SPAN_STEP: Ratio<i64> = Ratio::new_raw(1, 1920);
+pub(crate) const SPAN_STEP: Ratio<i64> = Ratio::new_raw(1, 1920);
 /// The colour of a new key colour when the look follows the theme. A node
 /// definition does not see the theme, so it is a grey that shows on light and
 /// dark themes.
-const KEY_COLOR: [u8; 4] = [128, 128, 128, 255];
+pub(crate) const KEY_COLOR: [u8; 4] = [128, 128, 128, 255];
 /// The key of the plot data in the state of the node.
 const DATA: &str = "data";
 /// The key of the figures in the state of the node.
@@ -219,7 +219,7 @@ impl Look {
 
 impl Conf {
     /// The conf as a quoted Steel datum, for `pat/plot-figures`.
-    fn expr(&self) -> String {
+    pub(crate) fn expr(&self) -> String {
         let text = |t: &Option<String>| t.as_ref().map_or("#f".to_string(), |t| format!("{t:?}"));
         let layout = match self.layout {
             ValueLayout::Stack => "stack",
@@ -293,10 +293,6 @@ impl Pplot {
                 "expand" => self.layout = ValueLayout::Expand,
                 _ => (),
             },
-            ("key-add", _) => self.key_colors.push(KeyColor {
-                key: String::new(),
-                color: self.look.color.unwrap_or(KEY_COLOR),
-            }),
             ("color", Datum::Str(c)) => {
                 self.look.color = Rgba::parse(c).map(|c| c.0).or(self.look.color)
             }
@@ -304,27 +300,9 @@ impl Pplot {
             ("y-min", v) => self.look.y_min = number(v).map(|n| n as f32),
             ("y-max", v) => self.look.y_max = number(v).map(|n| n as f32),
             (edit, v) => {
-                let Some((what, ix)) = edit.rsplit_once('-') else {
+                let new = self.look.color.unwrap_or(KEY_COLOR);
+                if !edit_key_colors(&mut self.key_colors, new, edit, v) {
                     return false;
-                };
-                let Some(ix) = ix
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&i| i < self.key_colors.len())
-                else {
-                    return false;
-                };
-                match (what, v) {
-                    ("key-name", Datum::Str(key)) => self.key_colors[ix].key = key.clone(),
-                    ("key-color", Datum::Str(c)) => {
-                        if let Some(c) = Rgba::parse(c).map(|c| c.0) {
-                            self.key_colors[ix].color = c;
-                        }
-                    }
-                    ("key-remove", _) => {
-                        self.key_colors.remove(ix);
-                    }
-                    _ => (),
                 }
             }
         }
@@ -391,40 +369,7 @@ impl Pplot {
             ],
             ..Choice::default()
         };
-        let mut keys: Vec<Element> = self
-            .key_colors
-            .iter()
-            .enumerate()
-            .map(|(i, kc)| {
-                hrow(vec![
-                    Element::TextInput(gantz_ui::TextInput {
-                        on: Some(Edit(format!("key-name-{i}"))),
-                        value: Some(kc.key.clone()),
-                        hint: Some("key".into()),
-                        ..gantz_ui::TextInput::default()
-                    }),
-                    Element::Color(Color {
-                        on: Some(Edit(format!("key-color-{i}"))),
-                        value: Some(Rgba(kc.color)),
-                        theme: false,
-                        tip: Some("the channel colour".into()),
-                        ..Color::default()
-                    }),
-                    Element::Button(Button {
-                        on: Some(Edit(format!("key-remove-{i}"))),
-                        label: Some("x".into()),
-                        tip: Some("remove this key colour".into()),
-                        ..Button::default()
-                    }),
-                ])
-            })
-            .collect();
-        keys.push(Element::Button(Button {
-            on: Some(Edit("key-add".into())),
-            label: Some("+".into()),
-            tip: Some("colour a map key or list index".into()),
-            ..Button::default()
-        }));
+        let keys = key_color_rows(&self.key_colors);
         let n_keys = keys.len();
         let span = |edit: &str, value: Ratio<i64>, tip: &str| {
             Element::Dialer(Dialer {
@@ -768,7 +713,10 @@ fn tagged(p: &Pplot) -> Option<Datum> {
 }
 
 /// Reads an exact rational keyword value, for example `2` or `1/3`.
-fn ratio_keyword(args: &SugarArgs<'_>, key: &str) -> Result<Option<Ratio<i64>>, FormatError> {
+pub(crate) fn ratio_keyword(
+    args: &SugarArgs<'_>,
+    key: &str,
+) -> Result<Option<Ratio<i64>>, FormatError> {
     args.keyword_verbatim(key)?
         .map(|src| {
             crate::mini::parse_number(src)
@@ -951,8 +899,81 @@ fn panel(span: [f64; 2], chans: &[(&ChannelKey, &Channel)], titled: bool, conf: 
     form("panel", attrs, figs)
 }
 
+/// The controls that edit `keys`: a name, a colour and a remove button for
+/// each key colour, then a button that adds one. [`edit_key_colors`] applies
+/// their edits.
+pub(crate) fn key_color_rows(keys: &[KeyColor]) -> Vec<Element> {
+    let row = |(i, kc): (usize, &KeyColor)| {
+        hrow(vec![
+            Element::TextInput(gantz_ui::TextInput {
+                on: Some(Edit(format!("key-name-{i}"))),
+                value: Some(kc.key.clone()),
+                hint: Some("key".into()),
+                ..gantz_ui::TextInput::default()
+            }),
+            Element::Color(Color {
+                on: Some(Edit(format!("key-color-{i}"))),
+                value: Some(Rgba(kc.color)),
+                theme: false,
+                tip: Some("the channel colour".into()),
+                ..Color::default()
+            }),
+            Element::Button(Button {
+                on: Some(Edit(format!("key-remove-{i}"))),
+                label: Some("x".into()),
+                tip: Some("remove this key colour".into()),
+                ..Button::default()
+            }),
+        ])
+    };
+    let add = Element::Button(Button {
+        on: Some(Edit("key-add".into())),
+        label: Some("+".into()),
+        tip: Some("colour a map key or list index".into()),
+        ..Button::default()
+    });
+    keys.iter().enumerate().map(row).chain([add]).collect()
+}
+
+/// Applies `edit` with `value` to `keys` when it is an edit of
+/// [`key_color_rows`]. A key that the edit adds takes the colour `new`. Gives
+/// whether `edit` was one of those edits.
+pub(crate) fn edit_key_colors(
+    keys: &mut Vec<KeyColor>,
+    new: [u8; 4],
+    edit: &str,
+    value: &Datum,
+) -> bool {
+    if edit == "key-add" {
+        keys.push(KeyColor {
+            key: String::new(),
+            color: new,
+        });
+        return true;
+    }
+    let Some((what, ix)) = edit.rsplit_once('-') else {
+        return false;
+    };
+    let Some(ix) = ix.parse::<usize>().ok().filter(|&i| i < keys.len()) else {
+        return false;
+    };
+    match (what, value) {
+        ("key-name", Datum::Str(key)) => keys[ix].key = key.clone(),
+        ("key-color", Datum::Str(c)) => {
+            if let Some(c) = Rgba::parse(c).map(|c| c.0) {
+                keys[ix].color = c;
+            }
+        }
+        ("key-remove", _) => {
+            keys.remove(ix);
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// A row of elements.
-fn hrow(children: Vec<Element>) -> Element {
+pub(crate) fn hrow(children: Vec<Element>) -> Element {
     Element::Row(gantz_ui::Row {
         gap: None,
         align: None,
@@ -962,7 +983,7 @@ fn hrow(children: Vec<Element>) -> Element {
 }
 
 /// A column of elements.
-fn vcol(children: Vec<Element>) -> Element {
+pub(crate) fn vcol(children: Vec<Element>) -> Element {
     Element::Col(gantz_ui::Col {
         gap: None,
         align: None,
@@ -972,7 +993,7 @@ fn vcol(children: Vec<Element>) -> Element {
 }
 
 /// The number that a control sent.
-fn number(value: &Datum) -> Option<f64> {
+pub(crate) fn number(value: &Datum) -> Option<f64> {
     match value {
         Datum::F64(f) => Some(*f),
         Datum::I64(i) => Some(*i as f64),
@@ -980,7 +1001,7 @@ fn number(value: &Datum) -> Option<f64> {
     }
 }
 
-fn to_f64(r: Ratio<i64>) -> f64 {
+pub(crate) fn to_f64(r: Ratio<i64>) -> f64 {
     *r.numer() as f64 / *r.denom() as f64
 }
 

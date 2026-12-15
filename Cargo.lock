@@ -3331,6 +3331,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui_timeline"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0404505937b4bee0659e7abf55eae816b2cfe15abb6c5999dc3460c804bf1569"
+dependencies = [
+ "egui",
+ "egui_plot",
+]
+
+[[package]]
 name = "either"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4024,6 +4034,7 @@ dependencies = [
  "egui_graph",
  "egui_plot",
  "egui_tiles",
+ "egui_timeline",
  "gantz_ca",
  "gantz_core",
  "gantz_edit",

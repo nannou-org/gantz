@@ -141,6 +141,7 @@ fn builtins_match_expected_name_set() {
         "sched.pick",
         "sched.split",
         "pat.plot",
+        "pat.timeline",
         "plot",
         "set",
         "sleep",
@@ -170,7 +171,7 @@ fn gui_marker_registry() -> DataReg {
     use std::time::Duration;
     let text = "\
 (graph child
-  (n number) (b gui) (v (gui view))
+  (n number) (b gui) (v (gui view)) (t pat.timeline)
   (-> n (b 0)))
 
 (graph parent
@@ -221,6 +222,10 @@ fn gui_marker_registry_lookups() {
     assert!(reg.node_at(&parent, &[0]).is_some());
     assert!(reg.node_at(&parent, &[0, 0]).is_some());
     assert!(reg.node_at(&parent, &[0, 9]).is_none());
+    assert_eq!(
+        gantz_egui::reg::n_inputs_at(&reg, &parent, &[0, 3]),
+        Some(1)
+    );
     assert_eq!(
         gantz_egui::reg::n_outputs_at(&reg, &parent, &[0, 0]),
         Some(1)
@@ -339,6 +344,33 @@ fn node_set_cases() -> Vec<gantz_format::Datum> {
                 ("margin", Datum::Bool(true)),
                 ("y_min", Datum::Null),
                 ("y_max", Datum::F64(2.0)),
+            ],
+        ),
+        node_datum(
+            "Ptimeline",
+            vec![
+                ("start", Datum::Seq(vec![Datum::I64(1), Datum::I64(2)])),
+                ("end", Datum::Seq(vec![Datum::I64(8), Datum::I64(1)])),
+                ("beats", Datum::U64(3)),
+                ("res", Datum::U64(256)),
+                (
+                    "key_colors",
+                    Datum::Seq(vec![Datum::Map(vec![
+                        ("key".to_string(), Datum::Str("note".into())),
+                        (
+                            "color".to_string(),
+                            Datum::Seq(vec![
+                                Datum::U64(50),
+                                Datum::U64(100),
+                                Datum::U64(200),
+                                Datum::U64(255),
+                            ]),
+                        ),
+                    ])]),
+                ),
+                ("color", Datum::Null),
+                ("width", Datum::U64(240)),
+                ("height", Datum::U64(60)),
             ],
         ),
         node_datum("Gui", vec![]),
@@ -890,6 +922,10 @@ fn node_set_addr_pins() {
         (
             "Pplot",
             "6dfe88ae422a217b5a836ee4ac12e047b620458c9c90826ef33d0263993c6ed4",
+        ),
+        (
+            "Ptimeline",
+            "3f8b7a9dd3ded859feefbbf73a4e50357650b0877b0e031750b7bfb546a2a5b8",
         ),
         (
             "Sample",

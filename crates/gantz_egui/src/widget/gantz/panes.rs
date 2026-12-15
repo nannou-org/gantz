@@ -1058,16 +1058,15 @@ fn read_dropped_file(file: &egui::DroppedFile) -> Option<Vec<u8>> {
     None
 }
 
-/// The output count of every node in `g`. It backs the GUI Preview tree's
-/// push-eval resolver, since a push entry fn's identity covers the count.
+/// The input and output counts for pull and push evaluations in GUI Preview.
 ///
 /// Nodes reify transiently through the codec. A weight with an unknown tag
 /// fails to reify and reports no count.
-fn node_output_counts(
+fn node_socket_counts(
     registry: &Env<'_>,
     codec: &crate::node::NodeCodec,
     g: &gantz_ca::DataGraph,
-) -> HashMap<node::Id, usize> {
+) -> HashMap<node::Id, (usize, usize)> {
     use gantz_core::Node;
     use petgraph::visit::{IntoNodeReferences, NodeRef};
     let get_node = |ca: &gantz_ca::ContentAddr| registry.node(ca);
@@ -1075,7 +1074,10 @@ fn node_output_counts(
     g.node_references()
         .filter_map(|n| {
             let inst = codec.reify(n.weight()).ok()?;
-            Some((n.id().index(), inst.node.n_outputs(ctx)))
+            Some((
+                n.id().index(),
+                (inst.node.n_inputs(ctx), inst.node.n_outputs(ctx)),
+            ))
         })
         .collect()
 }
@@ -1256,13 +1258,14 @@ fn gui_preview_tree(
         .registry
         .head_commit(head)
         .map(|commit| commit.graph.into());
-    let n_outs = node_output_counts(env, codec, graph);
-    let resolver = |p: &[node::Id]| -> Option<usize> {
-        match p {
-            // Top-level nodes read the working graph.
-            [ix] => n_outs.get(ix).copied(),
-            _ => crate::reg::n_outputs_at(env, head_ca.as_ref()?, p),
-        }
+    let counts = node_socket_counts(env, codec, graph);
+    let n_inputs = |p: &[node::Id]| match p {
+        [ix] => Some(counts.get(ix)?.0),
+        _ => crate::reg::n_inputs_at(env, head_ca.as_ref()?, p),
+    };
+    let n_outputs = |p: &[node::Id]| match p {
+        [ix] => Some(counts.get(ix)?.1),
+        _ => crate::reg::n_outputs_at(env, head_ca.as_ref()?, p),
     };
     let ref_gui = |chain: &[node::Id]| -> Option<node::Id> {
         let (_, marker) = crate::reg::resolve_ref_chain(env, head_ca?, chain)?;
@@ -1272,7 +1275,8 @@ fn gui_preview_tree(
     let mut node_ctx = NodeCtx::new(env, graph, &[], &inlets, &outlets, &[], vm, &mut writes);
     let root_id = egui::Id::new(("gantz-gui-preview", head));
     let r = crate::ui_tree::UiTree::new(root_id)
-        .n_outputs(&resolver)
+        .n_inputs(&n_inputs)
+        .n_outputs(&n_outputs)
         .ref_gui(&ref_gui)
         .show(&decoded.root, &mut node_ctx, ui);
     let mut payloads = r.payloads;

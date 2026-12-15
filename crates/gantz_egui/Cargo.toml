@@ -18,6 +18,7 @@ egui.workspace = true
 egui_extras = { workspace = true, features = ["svg"] }
 egui_graph.workspace = true
 egui_plot.workspace = true
+egui_timeline.workspace = true
 egui_tiles.workspace = true
 gantz_ca.workspace = true
 gantz_core.workspace = true
