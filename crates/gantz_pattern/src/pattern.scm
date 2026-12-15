@@ -990,12 +990,17 @@
 ;; eval without a numeric time or tick, or without `cps`, holds the
 ;; clock. Its span is then empty at the playhead.
 (define (pat/window st t dt cps)
-  (let ((p (pat//cps-pattern cps)))
-    (if (if (number? t) (if (number? dt) p #f) #f)
-        (let ((s (if (pair? st) st (list 0 t 1.0 t))))
-          (pat//advance (car s) (list-ref s 1) (list-ref s 2) (list-ref s 3)
-                        t dt p))
-        (pat//held st t))))
+  (pat//window st t dt (pat//tick-pattern t dt cps)))
+
+(define (pat//tick-pattern t dt cps)
+  (if (number? t) (if (number? dt) (pat//cps-pattern cps) #f) #f))
+
+(define (pat//window st t dt p)
+  (if p
+      (let ((s (if (pair? st) st (list 0 t 1.0 t))))
+        (pat//advance (car s) (list-ref s 1) (list-ref s 2) (list-ref s 3)
+                      t dt p))
+      (pat//held st t)))
 
 (define (pat//advance c te r last-t t dt cps)
   (let ((target (+ t dt)))
@@ -1039,21 +1044,22 @@
 ;; not run. It starts at that cycle on the eval time.
 ;;
 ;; Returns `(list span secs segs start-cps m)` as [`pat/window`] does, with
-;; the new map last. A partial eval with no numeric time returns `m` as it
-;; is, and its span is empty at the playhead.
+;; the new map last. A partial eval leaves `m` unchanged. Even when it
+;; carries a time, only the first complete tick starts the clock.
 (define (pat/clock-step m t dt cps)
-  (let ((r (pat/window (pat//clock-list m t) t dt cps)))
-    (let ((st (list-ref r 4)))
-      (list (car r)
-            (list-ref r 1)
-            (list-ref r 2)
-            (list-ref r 3)
-            (if (if (number? t) (pair? st) #f)
-                (hash 'cycle (car st)
-                      'secs (list-ref st 1)
-                      'cps (list-ref st 2)
-                      'time (list-ref st 3))
-                m)))))
+  (let ((p (pat//tick-pattern t dt cps)))
+    (let ((r (pat//window (pat//clock-list m t) t dt p)))
+      (let ((st (list-ref r 4)))
+        (list (car r)
+              (list-ref r 1)
+              (list-ref r 2)
+              (list-ref r 3)
+              (if p
+                  (hash 'cycle (car st)
+                        'secs (list-ref st 1)
+                        'cps (list-ref st 2)
+                        'time (list-ref st 3))
+                  m))))))
 
 ;; The clock map `m` as the state list of [`pat/window`], or void when it
 ;; has no `cycle`. See [`pat/clock-step`].

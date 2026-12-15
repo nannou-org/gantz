@@ -420,6 +420,18 @@ fn clock_steps() {
             "(((1 2) (1 2)) 10.5 1.0 ((1 2) 10.5 1.0 10.0))",
             "(pin-step (pat/clock-step ticked '() '() 1))",
         ),
+        (
+            "a_push_before_the_first_tick_does_not_start_the_clock",
+            "(((3 1) (7 2)) 12.0 1.0 ((7 2) 12.5 1.0 12.0))",
+            "(let ((r (pat/clock-step (hash 'cycle 3) 10.0 '() 1)))
+               (pin-step (pat/clock-step (list-ref r 4) 12.0 0.5 1)))",
+        ),
+        (
+            "a_tick_without_cps_does_not_start_the_clock",
+            "(((3 1) (7 2)) 12.0 1.0 ((7 2) 12.5 1.0 12.0))",
+            "(let ((r (pat/clock-step (hash 'cycle 3) 10.0 0.5 '())))
+               (pin-step (pat/clock-step (list-ref r 4) 12.0 0.5 1)))",
+        ),
         // A placed clock holds at its cycle, and stays placed.
         (
             "a_placed_clock_holds_at_its_cycle",
