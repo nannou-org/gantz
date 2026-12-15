@@ -75,11 +75,12 @@ impl NodeUi for NamedRef {
         let framed = match tree {
             Some(decoded) => {
                 let path = ctx.path();
-                let (n_outputs, ref_gui) = resolvers(registry, ref_ca, path);
+                let (n_inputs, n_outputs, ref_gui) = resolvers(registry, ref_ca, path);
                 let root_id = uictx.egui_id().with("gui");
                 let mut content = |ui: &mut egui::Ui| {
                     let r = UiTree::new(root_id)
                         .instance_prefix(path)
+                        .n_inputs(&n_inputs)
                         .n_outputs(&n_outputs)
                         .ref_gui(&ref_gui)
                         .show(&decoded.root, &mut ctx, ui);
@@ -144,9 +145,10 @@ impl NodeUi for NamedRef {
             return crate::default_view_ui(&ctx, ui);
         };
         let path = ctx.path();
-        let (n_outputs, ref_gui) = resolvers(registry, ref_ca, path);
+        let (n_inputs, n_outputs, ref_gui) = resolvers(registry, ref_ca, path);
         let r = UiTree::new(ui.id().with("gui"))
             .instance_prefix(path)
+            .n_inputs(&n_inputs)
             .n_outputs(&n_outputs)
             .ref_gui(&ref_gui)
             .show(&decoded.root, &mut ctx, ui);
@@ -170,9 +172,10 @@ impl NodeUi for NamedRef {
             return InspectorUiResponse::default();
         }
         let path = ctx.path();
-        let (n_outputs, ref_gui) = resolvers(registry, ref_ca, path);
+        let (n_inputs, n_outputs, ref_gui) = resolvers(registry, ref_ca, path);
         let r = UiTree::new(ui.id().with("gui-inspector"))
             .instance_prefix(path)
+            .n_inputs(&n_inputs)
             .n_outputs(&n_outputs)
             .ref_gui(&ref_gui)
             .show(&decoded.root, &mut ctx, ui);
@@ -347,13 +350,14 @@ impl NodeUi for NamedRef {
         let decoded = marker.and_then(|(ix, _)| marker_tree(ctx, ix));
         if let Some(cells) = decoded.as_ref().and_then(|d| table_cells(&d.root)) {
             let ref_ca = self.content_addr();
-            let (n_outputs, ref_gui) = resolvers(registry, ref_ca, &path);
+            let (n_inputs, n_outputs, ref_gui) = resolvers(registry, ref_ca, &path);
             for (i, cells) in cells.chunks(2).enumerate() {
                 body.row(row_h, |mut row| {
                     for (j, cell) in cells.iter().enumerate() {
                         row.col(|ui| {
                             let r = UiTree::new(ui.id().with(("gui-row", i, j)))
                                 .instance_prefix(&path)
+                                .n_inputs(&n_inputs)
                                 .n_outputs(&n_outputs)
                                 .ref_gui(&ref_gui)
                                 .show(cell, ctx, ui);
@@ -463,7 +467,7 @@ fn table_cells(root: &gantz_ui::Element) -> Option<&[gantz_ui::Element]> {
 }
 
 /// The interpreter resolvers for an instance of the graph at `ca` rendered at
-/// `path`. Output counts and ref-gui chains resolve through the environment
+/// `path`. Socket counts and ref-gui chains resolve through the environment
 /// relative to the referenced graph.
 fn resolvers<'a>(
     registry: &'a crate::Env<'a>,
@@ -471,8 +475,13 @@ fn resolvers<'a>(
     path: &'a [node::Id],
 ) -> (
     impl Fn(&[node::Id]) -> Option<usize> + 'a,
+    impl Fn(&[node::Id]) -> Option<usize> + 'a,
     impl Fn(&[node::Id]) -> Option<node::Id> + 'a,
 ) {
+    let n_inputs = move |p: &[node::Id]| {
+        let rel = p.strip_prefix(path)?;
+        crate::reg::n_inputs_at(registry, &ca, rel)
+    };
     let n_outputs = move |p: &[node::Id]| {
         let rel = p.strip_prefix(path)?;
         crate::reg::n_outputs_at(registry, &ca, rel)
@@ -481,7 +490,7 @@ fn resolvers<'a>(
         let (_, marker) = crate::reg::resolve_ref_chain(registry, ca, chain)?;
         Some(marker)
     };
-    (n_outputs, ref_gui)
+    (n_inputs, n_outputs, ref_gui)
 }
 
 /// The name's current head graph CA when this reference is outdated. Outdated

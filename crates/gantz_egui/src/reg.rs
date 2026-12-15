@@ -328,6 +328,13 @@ pub fn head_graph_addr(reg: &ca::Registry, name: &ca::Name) -> Option<ca::GraphA
     reg.commits().get(&head_ca).map(|commit| commit.graph)
 }
 
+/// The input count at a path in a referenced graph. See [`n_outputs_at`].
+pub fn n_inputs_at(env: &Env<'_>, ca: &ca::ContentAddr, rel_path: &[node::Id]) -> Option<usize> {
+    let node = env.node_at(ca, rel_path)?;
+    let get_node = |c: &ca::ContentAddr| env.node(c);
+    Some(node.n_inputs(node::MetaCtx::new(&get_node)))
+}
+
 /// The output count of the node at `rel_path` within the graph referenced by
 /// `ca`, resolved via [`Env::node_at`].
 ///
