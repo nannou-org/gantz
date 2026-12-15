@@ -66,9 +66,7 @@ pub type Snapshot = Vec<(Vec<node::Id>, Datum)>;
 /// once, when the commit does, and a state change makes no sync traffic.
 pub struct Snapshots;
 
-/// The registry section of the named graphs that keep their node state. A head
-/// keeps its state only if its name is here, so a graph with no name never
-/// does.
+/// A named graph keeps its node state only when its entry is `true`.
 ///
 /// An entry rides with the name, so the choice survives an edit.
 pub struct Keep;
@@ -250,7 +248,7 @@ pub fn restore_head(registry: &Registry, head: &Head, vm: &mut Engine) -> Result
 /// Whether `head` keeps its node state. See [`Keep`].
 pub fn keeps(registry: &Registry, head: &Head) -> bool {
     match head {
-        Head::Branch(name) => section_get::<Keep>(registry, name).is_some(),
+        Head::Branch(name) => section_get::<Keep>(registry, name) == Some(true),
         Head::Commit(_) => false,
     }
 }
@@ -260,7 +258,7 @@ pub fn keeps(registry: &Registry, head: &Head) -> bool {
 pub fn retain_kept(registry: &mut Registry) {
     let kept: BTreeSet<CommitAddr> = registry
         .heads()
-        .filter(|(name, _)| section_get::<Keep>(registry, name).is_some())
+        .filter(|(name, _)| section_get::<Keep>(registry, name) == Some(true))
         .map(|(_, ca)| ca)
         .collect();
     let unkept: Vec<Key> = registry
@@ -475,6 +473,49 @@ fn root_map(vm: &Engine, root: &str) -> Result<SteelHashMap, SteelErr> {
     }
 }
 
+fn split_path(path: &[usize]) -> Result<(SteelVal, &[usize]), SteelErr> {
+    let (&id, rest) = path
+        .split_first()
+        .ok_or_else(|| SteelErr::new(ErrorKind::Generic, "empty node path".into()))?;
+    let id = id
+        .try_into()
+        .map_err(|_| SteelErr::new(ErrorKind::Generic, "node_id out of range".into()))?;
+    Ok((SteelVal::IntV(id), rest))
+}
+
+/// Check the remaining indices even when a lookup or removal stops early.
+fn validate_tail(mut path: &[usize]) -> Result<(), SteelErr> {
+    while !path.is_empty() {
+        path = split_path(path)?.1;
+    }
+    Ok(())
+}
+
+/// Return the tree with the value at `path` set or removed.
+fn edit_tree(
+    tree: &SteelHashMap,
+    path: &[usize],
+    val: Option<SteelVal>,
+) -> Result<SteelHashMap, SteelErr> {
+    let (key, rest) = split_path(path)?;
+    let entry = if rest.is_empty() {
+        val
+    } else {
+        // A graph may replace a leaf at the same index. A leaf can itself
+        // hold a map. Only reuse a subtree keyed by node indices.
+        let nested = match tree.get(&key) {
+            Some(SteelVal::HashMapV(map)) if is_graph_state(map) => map,
+            _ if val.is_none() => {
+                validate_tail(rest)?;
+                return Ok(tree.clone());
+            }
+            _ => &Gc::new(steel::HashMap::new()).into(),
+        };
+        Some(SteelVal::HashMapV(edit_tree(nested, rest, val)?))
+    };
+    Ok(Gc::new(tree.alter(|_| entry, key)).into())
+}
+
 /// Set the value at `node_path` in the state tree `root`.
 fn update_in(
     vm: &mut Engine,
@@ -482,86 +523,19 @@ fn update_in(
     node_path: &[usize],
     val: SteelVal,
 ) -> Result<(), SteelErr> {
-    // Traverse the state tree to update the node value at the given path.
-    fn update_hashmap_value(
-        graph_state: &mut SteelHashMap,
-        node_path: &[usize],
-        val: SteelVal,
-    ) -> Result<(), SteelErr> {
-        match node_path {
-            &[] => Err(SteelErr::new(ErrorKind::Generic, "empty node path".into())),
-            &[node_id] => {
-                let id = node_id.try_into().expect("node_id out of range");
-                let key = SteelVal::IntV(id);
-                *graph_state = Gc::new(graph_state.update(key, val)).into();
-                Ok(())
-            }
-            &[graph_id, ..] => {
-                let id = graph_id.try_into().expect("node_id out of range");
-                let key = SteelVal::IntV(id);
-                let update = |opt: Option<SteelVal>| {
-                    // Lazily initialize empty hashmap if not present.
-                    let mut state = match opt {
-                        Some(SteelVal::HashMapV(state)) => state,
-                        None => Gc::new(steel::HashMap::new()).into(),
-                        Some(_) => panic!("graph state was not a hashmap"),
-                    };
-                    update_hashmap_value(&mut state, &node_path[1..], val)
-                        .expect("failed to update value");
-                    Some(SteelVal::HashMapV(state))
-                };
-                *graph_state = Gc::new(graph_state.alter(update, key)).into();
-                Ok(())
-            }
-        }
-    }
-
-    let mut root_state = root_map(vm, root)?;
-    update_hashmap_value(&mut root_state, node_path, val)?;
-    vm.update_value(root, SteelVal::HashMapV(root_state));
+    let updated = edit_tree(&root_map(vm, root)?, node_path, Some(val))?;
+    vm.update_value(root, SteelVal::HashMapV(updated));
     Ok(())
 }
 
 /// Remove the value at `node_path` in the state tree `root`. A no-op if
 /// `root` is not initialized.
 fn remove_in(vm: &mut Engine, root: &str, node_path: &[usize]) -> Result<(), SteelErr> {
-    fn remove_hashmap_value(
-        graph_state: &mut SteelHashMap,
-        node_path: &[usize],
-    ) -> Result<(), SteelErr> {
-        match node_path {
-            &[] => Err(SteelErr::new(ErrorKind::Generic, "empty node path".into())),
-            &[node_id] => {
-                let id = node_id.try_into().expect("node_id out of range");
-                let key = SteelVal::IntV(id);
-                *graph_state = Gc::new(graph_state.alter(|_| None, key)).into();
-                Ok(())
-            }
-            &[graph_id, ..] => {
-                let id = graph_id.try_into().expect("node_id out of range");
-                let key = SteelVal::IntV(id);
-                let remove = |opt: Option<SteelVal>| match opt {
-                    Some(SteelVal::HashMapV(mut nested)) => {
-                        remove_hashmap_value(&mut nested, &node_path[1..])
-                            .expect("failed to remove value");
-                        Some(SteelVal::HashMapV(nested))
-                    }
-                    // No nested state found, nothing to remove.
-                    other => other,
-                };
-                *graph_state = Gc::new(graph_state.alter(remove, key)).into();
-                Ok(())
-            }
-        }
-    }
-
     if vm.extract_value(root).is_err() {
-        // No state initialized yet, nothing to remove.
         return Ok(());
     }
-    let mut root_state = root_map(vm, root)?;
-    remove_hashmap_value(&mut root_state, node_path)?;
-    vm.update_value(root, SteelVal::HashMapV(root_state));
+    let updated = edit_tree(&root_map(vm, root)?, node_path, None)?;
+    vm.update_value(root, SteelVal::HashMapV(updated));
     Ok(())
 }
 
@@ -605,31 +579,21 @@ fn remap_in(
 
 /// The value at `node_path` in the state tree `root`.
 fn extract_in(vm: &Engine, root: &str, node_path: &[usize]) -> Result<Option<SteelVal>, SteelErr> {
-    // Traverse the state tree to extract the node value at the given path.
-    fn extract_hashmap_value(
-        graph_state: &SteelHashMap,
-        node_path: &[usize],
-    ) -> Result<Option<SteelVal>, SteelErr> {
-        match node_path {
-            &[] => Err(SteelErr::new(ErrorKind::Generic, "empty node path".into())),
-            &[node_id] => {
-                let id = node_id.try_into().expect("node_id out of range");
-                let key = SteelVal::IntV(id);
-                Ok(graph_state.get(&key).cloned())
-            }
-            &[graph_id, ..] => {
-                let id = graph_id.try_into().expect("node_id out of range");
-                let key = SteelVal::IntV(id);
-                let Some(SteelVal::HashMapV(state)) = graph_state.get(&key) else {
-                    return Ok(None);
-                };
-                extract_hashmap_value(state, &node_path[1..])
-            }
+    let tree = root_map(vm, root)?;
+    let mut map = &tree;
+    let mut path = node_path;
+    loop {
+        let (key, rest) = split_path(path)?;
+        if rest.is_empty() {
+            return Ok(map.get(&key).cloned());
         }
+        let Some(SteelVal::HashMapV(nested)) = map.get(&key) else {
+            validate_tail(rest)?;
+            return Ok(None);
+        };
+        map = nested;
+        path = rest;
     }
-
-    let root_state = root_map(vm, root)?;
-    extract_hashmap_value(&root_state, node_path)
 }
 
 #[cfg(test)]
@@ -648,6 +612,66 @@ mod tests {
 
     fn id_at(vm: &Engine, path: &[usize]) -> Option<SteelVal> {
         id(vm, path).unwrap()
+    }
+
+    #[test]
+    fn only_a_true_keep_flag_retains_a_snapshot() {
+        let mut registry = Registry::default();
+        let graph = registry.add_graph(gantz_ca::DataGraph::default());
+        let commit = registry.add_commit(gantz_ca::Commit::new(Default::default(), None, graph));
+        let name: Name = "patch".parse().unwrap();
+        let head = Head::Branch(name.clone());
+        registry.set_head(name.clone(), commit);
+        gantz_ca::section_insert::<Snapshots>(&mut registry, commit, &vec![]).unwrap();
+        for keep in [true, false] {
+            gantz_ca::section_insert::<Keep>(&mut registry, name.clone(), &keep).unwrap();
+            assert_eq!(keeps(&registry, &head), keep);
+            retain_kept(&mut registry);
+            assert_eq!(section_get::<Snapshots>(&registry, &commit).is_some(), keep);
+        }
+    }
+
+    #[test]
+    fn a_graph_can_replace_a_scalar_during_registration() {
+        let mut vm = vm(&[]);
+        update(&mut vm, &[2], 17_isize).unwrap();
+        update(&mut vm, &[1, 0], 5_isize).unwrap();
+        remove_value(&mut vm, &[1, 0, 3]).unwrap();
+        assert_eq!(extract::<isize>(&vm, &[1, 0]).unwrap(), Some(5));
+        init_value_if_absent(&mut vm, &[1, 0, 3], || SteelVal::IntV(7)).unwrap();
+        assert_eq!(extract::<isize>(&vm, &[1, 0, 3]).unwrap(), Some(7));
+        assert_eq!(extract::<isize>(&vm, &[2]).unwrap(), Some(17));
+    }
+
+    #[test]
+    fn replacing_a_map_leaf_preserves_child_snapshots() {
+        let mut vm = vm(&[]);
+        let leaf = Datum::Map(vec![("value".into(), Datum::I64(5))]);
+        update_value(&mut vm, &[1], datum::to_steel(&leaf)).unwrap();
+        remove_value(&mut vm, &[1, 0]).unwrap();
+        assert_eq!(snapshot(&vm), [(vec![1], leaf)]);
+
+        init_value_if_absent(&mut vm, &[1, 0], || SteelVal::IntV(7)).unwrap();
+        let saved = snapshot(&vm);
+        assert_eq!(saved, [(vec![1, 0], Datum::I64(7))]);
+        update(&mut vm, &[1, 0], 9_isize).unwrap();
+        restore(&mut vm, &saved).unwrap();
+        assert_eq!(extract::<isize>(&vm, &[1, 0]).unwrap(), Some(7));
+    }
+
+    #[test]
+    fn invalid_nested_paths_leave_state_intact() {
+        let mut vm = vm(&[]);
+        update(&mut vm, &[0, 1], 5_isize).unwrap();
+        update(&mut vm, &[1], 7_isize).unwrap();
+        let before = snapshot(&vm);
+        for parent in [0, 1, 2] {
+            let invalid = &[parent, usize::MAX];
+            assert!(update(&mut vm, invalid, 6_isize).is_err());
+            assert!(remove_value(&mut vm, invalid).is_err());
+            assert!(extract_value(&vm, invalid).is_err());
+        }
+        assert_eq!(snapshot(&vm), before);
     }
 
     /// A swap-remove moves the swapped node's identity with its nested
