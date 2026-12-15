@@ -63,6 +63,11 @@ const VIEW: &str = "view";
 const CYCLES: &str = "cycles";
 /// The key of the flag of the view map that makes a timeline ask again.
 const STALE: &str = "stale";
+/// The key of the flag of the view map that makes a timeline queue one pull
+/// evaluation at the node.
+const PULL: &str = "pull";
+/// The key of the flag of the view map that keeps the playhead in view.
+const FOLLOW: &str = "follow";
 
 impl Ptimeline {
     /// The default body size, `[width, height]`.
@@ -245,7 +250,7 @@ impl NodeDef for Ptimeline {
         Meta {
             name: KEYWORD.into(),
             description: "Show a pattern as tracks on a timeline".into(),
-            inputs: 1,
+            inputs: 2,
             outputs: 0,
             stateful: true,
             pull: true,
@@ -259,15 +264,19 @@ impl NodeDef for Ptimeline {
     }
 
     /// Stores the figures of the pattern over the cycles that a timeline
-    /// asks for, if one asks.
+    /// asks for, if one asks, and the path of the playhead node. With no
+    /// pattern connected the timeline has no tracks.
     fn expr(&self, ctx: ExprArgs<'_>) -> Result<String, String> {
-        let Some(Some(p)) = ctx.inputs.first() else {
-            return Ok("(begin state)".to_string());
-        };
+        let input = |ix: usize| ctx.inputs.get(ix).copied().flatten();
+        let graph = ctx.path.split_last().map_or(&[][..], |(_, graph)| graph);
+        let here: Vec<String> = graph.iter().map(usize::to_string).collect();
         Ok(format!(
-            "(set! state (pat/timeline-update state {p} {} {}))",
+            "(set! state (pat/timeline-update state {} {} {} (quote ({})) {}))",
+            input(0).unwrap_or("'()"),
             self.res,
             self.conf().expr(),
+            here.join(" "),
+            input(1).unwrap_or("#f"),
         ))
     }
 
@@ -275,7 +284,14 @@ impl NodeDef for Ptimeline {
     /// compact form, and resizes. A pane shows the timeline with its ruler.
     fn view(&self) -> View {
         View {
-            inputs: vec![SocketDoc::new("pattern", "the pattern to show")],
+            inputs: vec![
+                SocketDoc::new("pattern", "the pattern to show"),
+                SocketDoc::new(
+                    "path",
+                    "the node whose state is the playhead, from a `bind`. a clock such as \
+                     `pat.window`, or a number of cycles",
+                ),
+            ],
             body: Some(self.timeline(true)),
             pane: Some(self.timeline(false)),
             resize: Some(Resize {
@@ -296,21 +312,30 @@ impl NodeDef for Ptimeline {
         p.apply(edit, value).then_some(p)
     }
 
-    /// A view of the cycles of the fields, with no figures yet.
+    /// A view of the cycles of the fields that follows the playhead, with no
+    /// figures yet. It wants a pull evaluation, as [`Self::sync_state`] does.
     fn init_state(&self) -> Option<Datum> {
         let cycles = [self.start, self.end].map(|r| Datum::F64(plot::to_f64(r)));
-        let view = Datum::Map(vec![(CYCLES.into(), Datum::Seq(cycles.into()))]);
+        let mut view = Datum::Map(vec![
+            (CYCLES.into(), Datum::Seq(cycles.into())),
+            (PULL.into(), Datum::Bool(true)),
+            (FOLLOW.into(), Datum::Bool(true)),
+        ]);
+        view.canonicalize();
         Some(Datum::Map(vec![(VIEW.into(), view)]))
     }
 
-    /// Marks the figures stale, so that a timeline asks for figures with the
-    /// look of the node. A state with no visible cycles starts again.
+    /// Marks the figures stale and wants one pull evaluation. A timeline then
+    /// asks for figures with the look of the node. The pull reaches the `bind`
+    /// of the playhead, and an evaluation from a tick does not. A state with
+    /// no visible cycles starts again.
     fn sync_state(&self, state: &Datum) -> Option<Datum> {
         let view = state.get(VIEW);
         if view.and_then(|view| view.get(CYCLES)).is_none() {
             return self.init_state();
         }
-        if view.and_then(|view| view.get(STALE)) == Some(&Datum::Bool(true)) {
+        let set = |flag: &str| view.and_then(|view| view.get(flag)) == Some(&Datum::Bool(true));
+        if set(STALE) && set(PULL) {
             return None;
         }
         let Datum::Map(entries) = state else {
@@ -319,8 +344,9 @@ impl NodeDef for Ptimeline {
         let mut entries = entries.clone();
         for (key, value) in &mut entries {
             if let (VIEW, Datum::Map(view)) = (key.as_str(), value) {
-                view.retain(|(k, _)| k != STALE);
+                view.retain(|(k, _)| k != STALE && k != PULL);
                 view.push((STALE.into(), Datum::Bool(true)));
+                view.push((PULL.into(), Datum::Bool(true)));
             }
         }
         let mut next = Datum::Map(entries);
@@ -404,42 +430,56 @@ fn tagged(p: &Ptimeline) -> Option<Datum> {
 mod tests {
     use super::*;
 
-    fn expr(node: &Ptimeline, input: Option<&str>) -> String {
+    fn expr(node: &Ptimeline, path: &[usize], inputs: &[Option<&str>]) -> String {
         let ctx = ExprArgs {
-            inputs: &[input],
+            inputs,
             outputs: &[],
-            path: &[0],
+            path,
             args: "%args",
         };
         node.expr(ctx).unwrap()
     }
 
     /// The expr updates the state from the pattern, with the slice count and
-    /// the conf of the node. With no pattern the state stays.
+    /// the conf of the node, the path of its graph and the playhead path. An
+    /// input with no connection passes no pattern and no playhead.
     #[test]
     fn expr_updates_the_state() {
         let node = Ptimeline::default();
         assert_eq!(
-            expr(&node, Some("p")),
-            "(set! state (pat/timeline-update state p 384 (quote (expand #f () #f #f))))",
+            expr(&node, &[3, 7], &[Some("p"), Some("b")]),
+            "(set! state (pat/timeline-update state p 384 \
+             (quote (expand #f () #f #f)) (quote (3)) b))",
         );
-        assert_eq!(expr(&node, None), "(begin state)");
+        assert_eq!(
+            expr(&node, &[7], &[None, None]),
+            "(set! state (pat/timeline-update state '() 384 \
+             (quote (expand #f () #f #f)) (quote ()) #f))",
+        );
     }
 
-    /// A new node shows the cycles of its fields. A sync marks the figures
-    /// stale once, and keeps the visible cycles.
+    /// A new node shows the cycles of its fields and wants a pull. A sync
+    /// marks the figures stale and keeps the visible cycles. A second sync
+    /// changes nothing, until a timeline clears the pull.
     #[test]
     fn state_starts_at_the_fields_and_syncs_stale() {
         let node = Ptimeline::default();
         let state = node.init_state().unwrap();
         let cycles = |state: &Datum| state.get(VIEW).and_then(|v| v.get(CYCLES)).cloned();
+        let flag = |state: &Datum, flag: &str| {
+            state.get(VIEW).and_then(|v| v.get(flag)) == Some(&Datum::Bool(true))
+        };
         let span = Datum::Seq(vec![Datum::F64(0.0), Datum::F64(4.0)]);
         assert_eq!(cycles(&state), Some(span.clone()));
+        assert!(flag(&state, PULL) && !flag(&state, STALE));
         let synced = node.sync_state(&state).unwrap();
-        assert_eq!(cycles(&synced), Some(span));
-        let stale = synced.get(VIEW).and_then(|v| v.get(STALE));
-        assert_eq!(stale, Some(&Datum::Bool(true)));
+        assert_eq!(cycles(&synced), Some(span.clone()));
+        assert!(flag(&synced, PULL) && flag(&synced, STALE));
         assert_eq!(node.sync_state(&synced), None);
+        let stale = Datum::Bool(true);
+        let pulled = Datum::Map(vec![(CYCLES.into(), span), (STALE.into(), stale)]);
+        let pulled = Datum::Map(vec![(VIEW.into(), pulled)]);
+        assert!(flag(&node.sync_state(&pulled).unwrap(), PULL));
         assert_eq!(node.sync_state(&Datum::Seq(vec![])), node.init_state());
     }
 

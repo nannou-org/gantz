@@ -19,6 +19,21 @@
           #f)
       #f))
 
+;; The `playhead` entry of the view of a `pat.timeline` node after an
+;; evaluation: the path of the node whose state is the playhead, from the
+;; root graph.
+;;
+;; `now` is the entry that the view has. `here` is the path of the graph of
+;; the timeline node. `bind` is the value of the playhead input: a path
+;; within that graph, as a `bind` node gives it. Only a pull evaluation
+;; reaches a `bind` node. Any other evaluation brings no path, as does an
+;; input with no connection, and the entry stays as it is. A timeline that
+;; queues a pull evaluation clears the entry first.
+(define (pat//timeline-playhead now here bind)
+  (if (if (list? bind) (not (empty? bind)) #f)
+      (append here bind)
+      now))
+
 ;; The state of a `pat.timeline` node after an evaluation with the pattern
 ;; `p`.
 ;;
@@ -32,29 +47,33 @@
 ;; query.
 ;;
 ;; `res` is the number of slices that a signal is sampled over, and `conf`
-;; the conf of `pat/plot-figures`.
-(define (pat/timeline-update st p res conf)
+;; the conf of `pat/plot-figures`. `here` and `bind` give the `playhead` of
+;; the view. See `pat//timeline-playhead`.
+(define (pat/timeline-update st p res conf here bind)
   (let ((st (if (hash? st) st (hash))))
-    (let ((view (let ((v (hash-try-get st 'view))) (if (hash? v) v (hash)))))
-      (let ((want (hash-try-get view 'want)))
-        (if (pat//cycles? want)
-            (let ((m (pat/plot-figures
-                      (pat/plot-data
-                       p
-                       (pat/span (pat/rationalize (car want))
-                                 (pat/rationalize (car (cdr want))))
-                       res)
-                      conf)))
-              (hash-insert
-               (hash-insert
-                (hash-insert st 'figures (hash-ref m 'figures))
-                'summary
-                (hash-ref m 'summary))
-               'view
-               (hash-insert
-                (hash-insert (hash-insert view 'queried want) 'want #f)
-                'stale
-                #f)))
-            (if (hash-try-get view 'stale)
-                st
-                (hash-insert st 'view (hash-insert view 'stale #t))))))))
+    (let ((old (let ((v (hash-try-get st 'view))) (if (hash? v) v (hash)))))
+      (let ((playhead (pat//timeline-playhead (hash-try-get old 'playhead) here bind)))
+        (let ((moved (not (equal? playhead (hash-try-get old 'playhead)))))
+          (let ((view (if moved (hash-insert old 'playhead playhead) old))
+                (want (hash-try-get old 'want)))
+            (if (pat//cycles? want)
+                (let ((m (pat/plot-figures
+                          (pat/plot-data
+                           p
+                           (pat/span (pat/rationalize (car want))
+                                     (pat/rationalize (car (cdr want))))
+                           res)
+                          conf)))
+                  (hash-insert
+                   (hash-insert
+                    (hash-insert st 'figures (hash-ref m 'figures))
+                    'summary
+                    (hash-ref m 'summary))
+                   'view
+                   (hash-insert
+                    (hash-insert (hash-insert view 'queried want) 'want #f)
+                    'stale
+                    #f)))
+                (if (hash-try-get view 'stale)
+                    (if moved (hash-insert st 'view view) st)
+                    (hash-insert st 'view (hash-insert view 'stale #t))))))))))

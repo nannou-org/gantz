@@ -5,11 +5,17 @@
 //! time axis with the ruler and the grid, and the `x` of a figure is its
 //! place on that axis. A compact timeline draws the tracks alone, as thin
 //! rows.
+//!
+//! The tracks come in groups, each with a playhead of its own. A timeline of
+//! one group draws its playhead over the ruler and every track. A timeline of
+//! several groups draws a row with the name of each group above its tracks,
+//! and each playhead over the tracks of its group.
 
 use super::canvas::panel_body;
 use super::plot::{PlotFrame, stacked};
 use egui_timeline as tl;
-use gantz_ui::figure::Panel;
+use gantz_ui::figure::{Figure, Panel};
+use steel::SteelVal;
 
 /// How a timeline draws.
 #[derive(Clone, Copy, Debug)]
@@ -18,18 +24,36 @@ pub(crate) struct Params {
     pub beats: u32,
     /// Whether the tracks draw alone, as thin rows.
     pub compact: bool,
+    /// Whether the view keeps the first playhead visible.
+    pub follow: bool,
+}
+
+/// One group of the tracks of a timeline.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Group<'a> {
+    /// The name of the group, for its row in a timeline of several groups.
+    pub name: &'a str,
+    /// The panels of the tracks.
+    pub panels: &'a [Panel],
+    /// The playhead of the group, in cycles.
+    pub playhead: Option<f64>,
 }
 
 /// The outcome of one frame of a timeline.
 pub(crate) struct Shown {
     pub response: egui::Response,
-    /// The visible cycles after a pan or a zoom of this frame.
+    /// The visible cycles after a pan, a zoom or a turn of the page of this
+    /// frame.
     pub view: Option<[f64; 2]>,
+    /// The cycle that each group seeks to, by the index of the group.
+    pub seeks: Vec<(usize, f64)>,
+    /// Whether the view follows the playhead, when this frame changed it.
+    pub follow: Option<bool>,
 }
 
 /// The map that the element and the bound node share. See
 /// [`gantz_ui::Timeline`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Sync {
     /// The visible cycles.
     pub cycles: Option<[f64; 2]>,
@@ -39,6 +63,12 @@ pub(crate) struct Sync {
     pub asked: bool,
     /// Whether the figures may be out of date.
     pub stale: bool,
+    /// Whether the node wants one pull evaluation.
+    pub pull: bool,
+    /// The path of the node whose state is the playhead.
+    pub playhead: Option<Vec<usize>>,
+    /// Whether the view keeps the playhead visible.
+    pub follow: bool,
 }
 
 /// What the element does to keep the figures current.
@@ -78,10 +108,18 @@ const BEAT_TICKS: i64 = 1920;
 const HEADER_W: f32 = 96.0;
 /// The height of a track, in points.
 const TRACK_H: f32 = 56.0;
+/// The height of the row of the name of a group, in points.
+const GROUP_H: f32 = 22.0;
 /// The inset of a track name from the edges of its header, in points.
 const HEADER_INSET: f32 = 6.0;
+/// The size of the handle at the top of a playhead, in points.
+const HANDLE: egui::Vec2 = egui::vec2(9.0, 11.0);
+/// The width of the playhead line of a compact timeline, in points.
+const COMPACT_PLAYHEAD_W: f32 = 1.5;
 /// The name of a track whose panel has no title.
 const UNTITLED: &str = "value";
+/// The key of the cycle of a playhead whose state is a map.
+const CYCLE: &str = "cycle";
 /// The fewest cycles that a view spans.
 const MIN_SPAN: f64 = 1.0 / 1024.0;
 /// The plot area of a track. The timeline draws the grid.
@@ -93,15 +131,49 @@ const TRACK_FRAME: PlotFrame = PlotFrame {
 
 impl Sync {
     /// The view map `view` of the bound state.
-    pub(crate) fn read(view: &steel::SteelVal) -> Self {
+    pub(crate) fn read(view: &SteelVal) -> Self {
         let at = |key: &str| super::state_at(view, &[key.to_string()]);
         let cycles = |key: &str| at(key).as_ref().and_then(super::cycles_of);
+        let flag = |key: &str| matches!(at(key), Some(SteelVal::BoolV(true)));
         Sync {
             cycles: cycles("cycles"),
             queried: cycles("queried"),
             asked: cycles("want").is_some(),
-            stale: matches!(at("stale"), Some(steel::SteelVal::BoolV(true))),
+            stale: flag("stale"),
+            pull: flag("pull"),
+            playhead: at("playhead").as_ref().and_then(node_path),
+            follow: flag("follow"),
         }
+    }
+}
+
+/// The node path that `val` lists, if it is a list of node ids.
+fn node_path(val: &SteelVal) -> Option<Vec<usize>> {
+    let (_, ids) = super::seq_elems(val)?;
+    let id = |id: &SteelVal| match id {
+        SteelVal::IntV(i) => usize::try_from(*i).ok(),
+        _ => None,
+    };
+    ids.iter().map(id).collect()
+}
+
+/// The cycle of the playhead whose state is `state`: the number itself, or
+/// the `cycle` entry of a map.
+pub(crate) fn playhead_cycle(state: &SteelVal) -> Option<f64> {
+    let cycle = match state {
+        SteelVal::HashMapV(_) => super::state_at(state, &[CYCLE.to_string()])?,
+        number => number.clone(),
+    };
+    gantz_core::datum::of_steel(&cycle).ok()?.as_f64()
+}
+
+/// The playhead state `state` moved to the cycle `cycle`. A map keeps its
+/// other entries.
+pub(crate) fn with_playhead_cycle(state: &SteelVal, cycle: f64) -> SteelVal {
+    let cycle = SteelVal::NumV(cycle);
+    match state {
+        SteelVal::HashMapV(_) => super::with_state_at(Some(state), &[CYCLE.to_string()], cycle),
+        _ => cycle,
     }
 }
 
@@ -159,46 +231,81 @@ fn next_ask(sync: &Sync, cycles: [f64; 2], now: f64, asked: Asked) -> (Option<As
     }
 }
 
-/// Draw the `panels` as the tracks of a timeline that shows the cycles of
+/// Draw the tracks of `groups` as a timeline that shows the cycles of
 /// `view`, filling `size`.
 pub(crate) fn timeline_body(
-    panels: &[Panel],
+    groups: &[Group<'_>],
     view: [f64; 2],
     params: Params,
     id: egui::Id,
     size: egui::Vec2,
     ui: &mut egui::Ui,
 ) -> Shown {
-    let view = [view[0].max(0.0), view[1].max(view[0].max(0.0) + MIN_SPAN)];
-    match params.compact {
-        true => Shown {
-            response: compact(panels, view, id, size, ui),
-            view: None,
-        },
-        false => full(panels, view, params.beats.max(1), id, size, ui),
-    }
+    let start = view[0].max(0.0);
+    let view = [start, view[1].max(start + MIN_SPAN)];
+    let lead = groups.iter().find_map(|group| group.playhead);
+    let paged = match (params.follow, lead) {
+        (true, Some(playhead)) => page(view, playhead),
+        _ => None,
+    };
+    let view = paged.unwrap_or(view);
+    let mut shown = match params.compact {
+        true => compact(groups, view, id, size, ui),
+        false => full(groups, view, params, id, size, ui),
+    };
+    shown.view = shown.view.or(paged);
+    shown
 }
 
-/// The tracks alone, each a thin row, with no ruler and no names.
+/// The page of `view` that shows the cycle `at`, when `view` does not show
+/// it: `view` moved by a whole number of its lengths.
+fn page(view: [f64; 2], at: f64) -> Option<[f64; 2]> {
+    if (view[0]..view[1]).contains(&at) {
+        return None;
+    }
+    let len = view[1] - view[0];
+    let start = (view[0] + ((at - view[0]) / len).floor() * len).max(0.0);
+    Some([start, start + len])
+}
+
+/// The tracks alone, each a thin row, with no ruler and no names. Each
+/// playhead is a line over all the rows.
 fn compact(
-    panels: &[Panel],
+    groups: &[Group<'_>],
     view: [f64; 2],
     id: egui::Id,
     size: egui::Vec2,
     ui: &mut egui::Ui,
-) -> egui::Response {
+) -> Shown {
+    let panels: Vec<&Panel> = groups.iter().flat_map(|group| group.panels).collect();
     let empty = Panel::default();
-    stacked(panels.len(), size, ui, |i, sub_size, ui| {
-        let panel = panels.get(i).unwrap_or(&empty);
+    let response = stacked(panels.len(), size, ui, |i, sub_size, ui| {
+        let panel = panels.get(i).copied().unwrap_or(&empty);
         panel_body(TRACK_FRAME, panel, Some(view), id.with(i), sub_size, ui)
-    })
+    });
+    let rect = response.rect;
+    for (g, group) in groups.iter().enumerate() {
+        let shown = group.playhead.filter(|p| (view[0]..=view[1]).contains(p));
+        if let Some(playhead) = shown {
+            let along = ((playhead - view[0]) / (view[1] - view[0])) as f32;
+            let x = rect.left() + along * rect.width();
+            let stroke = egui::Stroke::new(COMPACT_PLAYHEAD_W, playhead_color(g, ui));
+            ui.painter().vline(x, rect.y_range(), stroke);
+        }
+    }
+    Shown {
+        response,
+        view: None,
+        seeks: vec![],
+        follow: None,
+    }
 }
 
 /// The timeline with its ruler, its grid and a named row per track.
 fn full(
-    panels: &[Panel],
+    groups: &[Group<'_>],
     view: [f64; 2],
-    beats: u32,
+    params: Params,
     id: egui::Id,
     size: egui::Vec2,
     ui: &mut egui::Ui,
@@ -208,6 +315,7 @@ fn full(
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
 
     let style = style(ui);
+    let beats = params.beats.max(1);
     let cycle_ticks = (BEAT_TICKS * i64::from(beats)) as f64;
     let width = f64::from((rect.width() - HEADER_W).max(1.0));
     let start = (view[0] * cycle_ticks).round() as i64;
@@ -215,8 +323,13 @@ fn full(
     let shown = (axis.start(), axis.ticks_per_point());
     let grid = tl::GridSpec::new(tl::Meter::new(BEAT_TICKS, i64::from(beats)));
     let faint = ui.visuals().faint_bg_color;
+    let lead = groups.iter().find_map(|group| group.playhead);
+    let titled = groups.len() > 1;
+    let mut follow = None;
+    let mut ruler_seek = None;
+    let mut rows = Vec::with_capacity(groups.len());
 
-    tl::Timeline::new()
+    let set_playhead = tl::Timeline::new()
         .header(HEADER_W)
         .show_with_axis(&mut child, &mut axis, &style)
         .background(|bg, ui| {
@@ -228,32 +341,84 @@ fn full(
         .pinned_tracks(|tracks, ui| {
             tracks
                 .next(ui)
-                .header(|ui| header(ui, "cycles", true))
+                .header(|ui| {
+                    let toggle = lead.is_some().then_some(params.follow);
+                    follow = ruler_header(ui, toggle);
+                })
                 .show(|_, ui| {
                     let label = &mut |l: &tl::ruler::Label| cycle_label(l, cycle_ticks);
-                    tl::ruler::musical_with_labels(ui, &axis, &grid, &style.ruler, label);
+                    let ruler = &style.ruler;
+                    ruler_seek =
+                        tl::ruler::musical_with_labels(ui, &axis, &grid, ruler, label).seek;
                 });
         })
         .tracks(|tracks, _viewport, ui| {
             let x = cycles(&axis, cycle_ticks, width);
             let row = tracks.full_rect.x_range();
-            for (i, panel) in panels.iter().enumerate() {
-                let name = panel.title.as_deref().unwrap_or(UNTITLED);
-                tracks
-                    .next(ui)
-                    .header(|ui| header(ui, name, false))
-                    .show(|timeline, ui| {
-                        let size = egui::vec2(timeline.full_rect.width(), TRACK_H);
-                        let r = panel_body(TRACK_FRAME, panel, Some(x), id.with(i), size, ui);
-                        ui.painter().hline(row, r.rect.bottom(), style.grid.beat);
-                    });
+            let mut track = 0;
+            for group in groups {
+                rows.push(tracks.group(ui, |tracks, ui| {
+                    if titled {
+                        tracks
+                            .next(ui)
+                            .header(|ui| header(ui, group.name, None))
+                            .show(|timeline, ui| {
+                                let size = egui::vec2(timeline.full_rect.width(), GROUP_H);
+                                let (cell, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                                ui.painter().rect_filled(cell, 0.0, faint);
+                            });
+                    }
+                    for panel in group.panels {
+                        let name = panel.title.as_deref().unwrap_or(UNTITLED);
+                        let value = group.playhead.and_then(|at| value_at(panel, at));
+                        tracks
+                            .next(ui)
+                            .header(|ui| header(ui, name, value.as_deref()))
+                            .show(|timeline, ui| {
+                                let size = egui::vec2(timeline.full_rect.width(), TRACK_H);
+                                let id = id.with(track);
+                                let r = panel_body(TRACK_FRAME, panel, Some(x), id, size, ui);
+                                ui.painter().hline(row, r.rect.bottom(), style.grid.beat);
+                            });
+                        track += 1;
+                    }
+                }));
             }
         });
 
+    let mut seeks = vec![];
+    for (g, (group, rows)) in groups.iter().zip(rows).enumerate() {
+        let Some(playhead) = group.playhead else {
+            continue;
+        };
+        let tick = (playhead * cycle_ticks).round() as i64;
+        let line = tl::Playhead::new().handle(HANDLE);
+        let line = match titled {
+            true => line.rows(rows),
+            false => line,
+        };
+        let style = tl::PlayheadStyle {
+            color: playhead_color(g, ui),
+        };
+        let dragged = set_playhead.playhead_drag_at(&mut child, &axis, tick, line, &style);
+        if let Some(tick) = dragged.seek.or(ruler_seek) {
+            seeks.push((g, tick as f64 / cycle_ticks));
+        }
+    }
+
     let moved = (axis.start(), axis.ticks_per_point()) != shown;
+    let view = moved.then(|| cycles(&axis, cycle_ticks, width));
+    // A pan or a zoom that takes the playhead out of view stops the follow,
+    // as the view would turn back to the page of the playhead at once.
+    let lost = |view: [f64; 2]| lead.is_some_and(|at| !(view[0]..view[1]).contains(&at));
+    if params.follow && view.is_some_and(lost) {
+        follow = Some(false);
+    }
     Shown {
         response,
-        view: moved.then(|| cycles(&axis, cycle_ticks, width)),
+        view,
+        seeks,
+        follow,
     }
 }
 
@@ -264,18 +429,76 @@ fn cycles(axis: &tl::TimeAxis, cycle_ticks: f64, width: f64) -> [f64; 2] {
     [start / cycle_ticks, end / cycle_ticks]
 }
 
-/// The name of a row in its header.
-fn header(ui: &mut egui::Ui, name: &str, weak: bool) {
+/// The header of a row: its name, and under it the value of the track at
+/// the playhead, if any.
+fn header(ui: &mut egui::Ui, name: &str, value: Option<&str>) {
+    let line = |ui: &mut egui::Ui, text: egui::RichText| {
+        ui.horizontal(|ui| {
+            ui.add_space(HEADER_INSET);
+            ui.add(egui::Label::new(text).selectable(false).truncate());
+        });
+    };
     ui.add_space(HEADER_INSET);
+    line(ui, egui::RichText::new(name));
+    if let Some(value) = value {
+        line(ui, egui::RichText::new(value).small().weak());
+    }
+}
+
+/// The header of the ruler: the unit of the ruler, and the toggle of the
+/// follow flag `follow` when the timeline has a playhead. Gives the new
+/// flag after a click of the toggle.
+fn ruler_header(ui: &mut egui::Ui, follow: Option<bool>) -> Option<bool> {
+    let mut clicked = None;
     ui.horizontal(|ui| {
         ui.add_space(HEADER_INSET);
-        let text = egui::RichText::new(name);
-        let text = match weak {
-            true => text.weak(),
-            false => text,
-        };
-        ui.add(egui::Label::new(text).selectable(false).truncate());
+        let unit = egui::RichText::new("cycles").small().weak();
+        ui.add(egui::Label::new(unit).selectable(false));
+        if let Some(follow) = follow {
+            let text = egui::RichText::new("follow").small();
+            let toggle = ui
+                .selectable_label(follow, text)
+                .on_hover_text("keep the playhead in view");
+            if toggle.clicked() {
+                clicked = Some(!follow);
+            }
+        }
     });
+    clicked
+}
+
+/// The value of the track of `panel` at the cycle `at`, as text, if a
+/// figure of the track covers the cycle.
+fn value_at(panel: &Panel, at: f64) -> Option<String> {
+    // The tip of a figure starts with the name of its track.
+    let value = |tip: &str| {
+        let named = panel.title.as_deref().and_then(|title| {
+            let rest = tip.strip_prefix(title)?;
+            rest.strip_prefix(": ")
+        });
+        named.unwrap_or(tip).to_string()
+    };
+    panel.figures.iter().rev().find_map(|figure| match figure {
+        Figure::Seg(s) if (s.from[0]..s.to[0]).contains(&at) => match &s.tip {
+            Some(tip) => Some(value(tip)),
+            None => Some(number(s.from[1])),
+        },
+        Figure::Rect(r) if (r.min[0]..r.max[0]).contains(&at) => {
+            r.label.clone().or_else(|| r.tip.as_deref().map(value))
+        }
+        Figure::Line(l) => l.points.windows(2).find_map(|pair| {
+            let [[x0, y0], [x1, y1]] = [pair[0], pair[1]];
+            let inside = x0 <= at && at <= x1 && x0 < x1;
+            inside.then(|| number(y0 + (y1 - y0) * (at - x0) / (x1 - x0)))
+        }),
+        _ => None,
+    })
+}
+
+/// `x` with up to three decimals.
+fn number(x: f64) -> String {
+    let text = format!("{x:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// The label of a ruler line: the cycle that starts at it, or the cycle and
@@ -283,14 +506,20 @@ fn header(ui: &mut egui::Ui, name: &str, weak: bool) {
 fn cycle_label(label: &tl::ruler::Label, cycle_ticks: f64) -> String {
     match label.rank {
         tl::StepRank::Bar => label.bar.to_string(),
-        _ => {
-            let cycle = format!("{:.3}", label.tick as f64 / cycle_ticks);
-            cycle
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_string()
-        }
+        _ => number(label.tick as f64 / cycle_ticks),
     }
+}
+
+/// The colour of the playhead of the group `g`.
+fn playhead_color(g: usize, ui: &egui::Ui) -> egui::Color32 {
+    let visuals = ui.visuals();
+    let colors = [
+        visuals.selection.stroke.color,
+        visuals.warn_fg_color,
+        visuals.hyperlink_color,
+        visuals.error_fg_color,
+    ];
+    colors[g % colors.len()]
 }
 
 /// The style of the timeline, from the visuals of `ui`.
@@ -316,7 +545,7 @@ fn style(ui: &egui::Ui) -> tl::TimelineStyle {
             ..tl::RulerStyle::default()
         },
         playhead: tl::PlayheadStyle {
-            color: visuals.selection.stroke.color,
+            color: playhead_color(0, ui),
         },
     }
 }
@@ -388,5 +617,67 @@ mod tests {
         let [start, end] = cycles(&axis, cycle_ticks, width);
         assert_eq!(start, 1.0);
         assert!((end - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_page_turns_by_whole_lengths_of_the_view() {
+        assert_eq!(page([0.0, 4.0], 3.9), None);
+        assert_eq!(page([0.0, 4.0], 4.0), Some([4.0, 8.0]));
+        assert_eq!(page([0.0, 4.0], 9.5), Some([8.0, 12.0]));
+        assert_eq!(page([8.0, 12.0], 1.0), Some([0.0, 4.0]));
+        // A page never starts before cycle 0.
+        assert_eq!(page([1.0, 3.0], 0.5), Some([0.0, 2.0]));
+    }
+
+    #[test]
+    fn the_value_at_a_cycle_is_of_the_figure_that_covers_it() {
+        use gantz_ui::figure::{Line, Rect, Seg};
+        let seg = |from: f64, to: f64, tip: &str| {
+            Figure::Seg(Seg {
+                from: [from, 1.0],
+                to: [to, 1.0],
+                color: None,
+                tip: Some(tip.into()),
+            })
+        };
+        let panel = Panel {
+            title: Some("freq".into()),
+            figures: vec![seg(0.0, 0.5, "freq: 220"), seg(0.5, 1.0, "440")],
+            ..Panel::default()
+        };
+        // The name of the track is left out of the value.
+        assert_eq!(value_at(&panel, 0.25).as_deref(), Some("220"));
+        assert_eq!(value_at(&panel, 0.5).as_deref(), Some("440"));
+        assert_eq!(value_at(&panel, 1.0), None);
+        let rect = Figure::Rect(Rect {
+            min: [0.0, 0.0],
+            max: [1.0, 1.0],
+            frac: true,
+            color: None,
+            label: Some("bd".into()),
+            tip: None,
+        });
+        let line = Figure::Line(Line {
+            points: vec![[0.0, 0.0], [2.0, 1.0]],
+            color: None,
+        });
+        let panel = Panel {
+            figures: vec![line, rect],
+            ..Panel::default()
+        };
+        assert_eq!(value_at(&panel, 0.5).as_deref(), Some("bd"));
+        assert_eq!(value_at(&panel, 1.5).as_deref(), Some("0.75"));
+    }
+
+    #[test]
+    fn a_playhead_is_a_number_or_the_cycle_of_a_map() {
+        let cycle = [CYCLE.to_string()];
+        let map = crate::ui_tree::with_state_at(None, &cycle, SteelVal::IntV(2));
+        assert_eq!(playhead_cycle(&SteelVal::NumV(1.5)), Some(1.5));
+        assert_eq!(playhead_cycle(&map), Some(2.0));
+        assert_eq!(playhead_cycle(&with_playhead_cycle(&map, 3.25)), Some(3.25));
+        let number = with_playhead_cycle(&SteelVal::NumV(1.0), 2.0);
+        assert_eq!(playhead_cycle(&number), Some(2.0));
+        assert_eq!(playhead_cycle(&SteelVal::Void), None);
     }
 }

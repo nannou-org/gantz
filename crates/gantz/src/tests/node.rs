@@ -142,6 +142,7 @@ fn builtins_match_expected_name_set() {
         "sched.split",
         "pat.plot",
         "pat.timeline",
+        "pat.window",
         "plot",
         "set",
         "sleep",
@@ -224,7 +225,7 @@ fn gui_marker_registry_lookups() {
     assert!(reg.node_at(&parent, &[0, 9]).is_none());
     assert_eq!(
         gantz_egui::reg::n_inputs_at(&reg, &parent, &[0, 3]),
-        Some(1)
+        Some(2)
     );
     assert_eq!(
         gantz_egui::reg::n_outputs_at(&reg, &parent, &[0, 0]),
@@ -373,6 +374,7 @@ fn node_set_cases() -> Vec<gantz_format::Datum> {
                 ("height", Datum::U64(60)),
             ],
         ),
+        node_datum("Pwindow", vec![]),
         node_datum("Gui", vec![]),
         node_datum(
             "Gui",
@@ -926,6 +928,10 @@ fn node_set_addr_pins() {
         (
             "Ptimeline",
             "3f8b7a9dd3ded859feefbbf73a4e50357650b0877b0e031750b7bfb546a2a5b8",
+        ),
+        (
+            "Pwindow",
+            "bb71bc6e5fa46a21697a847a47193bc78cb421c4efd7cb6b504f4268b571c0da",
         ),
         (
             "Sample",

@@ -1129,13 +1129,29 @@ impl Walk<'_> {
         let params = timeline::Params {
             beats: t.beats.unwrap_or(4),
             compact: t.compact,
+            follow: sync.follow,
         };
         let size = egui::vec2(
             t.w.unwrap_or_else(|| ui.available_width()),
             t.h.unwrap_or_else(|| ui.available_height()),
         );
-        let shown = timeline::timeline_body(&figs.panels, view, params, id, size, ui);
+        let playhead_state = sync
+            .playhead
+            .as_ref()
+            .and_then(|path| ctx.value_at(path).ok().flatten());
+        let group = timeline::Group {
+            name: "",
+            panels: &figs.panels,
+            playhead: playhead_state.as_ref().and_then(timeline::playhead_cycle),
+        };
+        let shown = timeline::timeline_body(&[group], view, params, id, size, ui);
         self.merge(shown.response);
+        if let (Some(&(_, cycle)), Some(playhead), Some(state)) =
+            (shown.seeks.first(), &sync.playhead, &playhead_state)
+        {
+            let sought = timeline::with_playhead_cycle(state, cycle);
+            self.emit_set(ctx, playhead, sought, false);
+        }
         let Some(At(keys)) = &t.view else {
             return;
         };
@@ -1144,21 +1160,32 @@ impl Walk<'_> {
             Some(timeline::Ask::Want(want)) => Some(want),
             _ => None,
         };
-        // The view map with each of the entries `cycles` and `want` that
-        // changed, within the rest of the state.
-        let entries = [("cycles", shown.view), ("want", want)];
-        let next = entries.into_iter().fold(None, |next, (name, cycles)| {
-            let Some([start, end]) = cycles else {
+        // The view map with each of its entries that changed, within the
+        // rest of the state.
+        let cycles = |[start, end]: [f64; 2]| {
+            SteelVal::ListV(vec![SteelVal::NumV(start), SteelVal::NumV(end)].into())
+        };
+        let pull = sync.pull && t.pull;
+        let entries = [
+            ("cycles", shown.view.map(cycles)),
+            ("want", want.map(cycles)),
+            ("follow", shown.follow.map(SteelVal::BoolV)),
+            ("pull", sync.pull.then_some(SteelVal::BoolV(false))),
+            // The pull evaluation writes the path again when the node still
+            // has a playhead.
+            ("playhead", pull.then_some(SteelVal::BoolV(false))),
+        ];
+        let next = entries.into_iter().fold(None, |next, (name, val)| {
+            let Some(val) = val else {
                 return next;
             };
             let at: Vec<String> = keys.iter().cloned().chain([name.to_string()]).collect();
-            let cycles = SteelVal::ListV(vec![SteelVal::NumV(start), SteelVal::NumV(end)].into());
-            Some(with_state_at(next.as_ref().or(state.as_ref()), &at, cycles))
+            Some(with_state_at(next.as_ref().or(state.as_ref()), &at, val))
         });
         if let Some(next) = next {
             self.emit_set(ctx, &path, next, false);
         }
-        if ask == Some(timeline::Ask::Pull) && t.pull {
+        if (ask == Some(timeline::Ask::Pull) || pull) && t.pull {
             self.emit_pull(&path);
         }
     }

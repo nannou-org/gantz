@@ -46,6 +46,7 @@ pub fn codec() -> gantz_egui::node::NodeCodec {
         def_kind::<gantz_pattern::SchedSplit>(),
         def_kind::<gantz_pattern::Pplot>(),
         def_kind::<gantz_pattern::Ptimeline>(),
+        def_kind::<gantz_pattern::Pwindow>(),
     ];
     let dsp = gantz_plyphon::node_defs().into_iter().map(dyn_def_kind);
     gantz_egui::node::NodeCodec::new(sugars(), kinds.into_iter().chain(dsp))

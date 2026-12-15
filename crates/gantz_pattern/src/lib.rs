@@ -22,7 +22,9 @@ pub mod plot;
 pub mod sugar;
 pub mod timeline;
 
-pub use node::{Pget, Pkey, Plensecs, Pmini, SchedGate, SchedPick, SchedSplit, builtins};
+pub use node::{
+    CYCLE, Pget, Pkey, Plensecs, Pmini, Pwindow, SchedGate, SchedPick, SchedSplit, builtins,
+};
 pub use plot::Pplot;
 pub use sugar::PatternSugar;
 pub use timeline::Ptimeline;
@@ -89,5 +91,6 @@ pub const BASE_RENAMES: &[(&str, &str)] = &[
     ("pstack", "pat.stack"),
     ("psteady", "pat.steady"),
     ("ptimecat", "pat.timecat"),
-    ("pwindow", "pat.window"),
+    ("pwindow", "pat.window.legacy"),
+    ("pat.window", "pat.window.legacy"),
 ];

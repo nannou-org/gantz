@@ -1,5 +1,5 @@
 use crate::mini;
-use crate::sugar::{GATE, GET, KEY, LENSECS, MINI, PICK, SPLIT};
+use crate::sugar::{GATE, GET, KEY, LENSECS, MINI, PICK, SPLIT, WINDOW};
 use gantz_nodedef::{Datum, ExprArgs, Meta, NodeDef, SocketDoc, View, key};
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +140,18 @@ pub struct SchedSplit {
     n: usize,
 }
 
+/// A tick-driven clock at a steady or patterned cps.
+///
+/// The outputs of each tick are the cycles of the tick, the seconds at which
+/// they start, the cps of each part of them and the cps at their start. The
+/// state of the node is the clock map of `pat/clock-step`. Its `cycle` entry
+/// is the playhead. A view such as a timeline reads it, and writes it to seek.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct Pwindow {}
+
+/// The key of the playhead in the state of a [`Pwindow`], in cycles.
+pub const CYCLE: &str = "cycle";
+
 impl Pkey {
     /// A node for the given key.
     pub fn new(key: impl Into<String>) -> Self {
@@ -200,6 +212,60 @@ impl SchedSplit {
 impl Default for SchedSplit {
     fn default() -> Self {
         SchedSplit::new("", 2)
+    }
+}
+
+impl NodeDef for Pwindow {
+    const TAG: &'static str = "Pwindow";
+
+    fn meta(&self) -> Meta {
+        Meta {
+            name: WINDOW.into(),
+            description: "Advance a tick-driven clock at a steady or patterned cps. Gives the \
+                          cycles of this tick, the seconds at which they start, the cps of each \
+                          part of them and the cps at their start."
+                .into(),
+            inputs: 2,
+            outputs: 4,
+            stateful: true,
+            requires: vec!["gantz/pattern".into()],
+            ..Meta::default()
+        }
+    }
+
+    /// Steps the clock map in the state by one tick. An input with no
+    /// connection passes the empty list, and the clock then does not advance.
+    fn expr(&self, ctx: ExprArgs<'_>) -> Result<String, String> {
+        let input = |ix: usize| ctx.inputs.get(ix).copied().flatten().unwrap_or("'()");
+        Ok(format!(
+            "(let ((r (pat/clock-step state (hash-ref {} 'time) {} {}))) \
+             (begin (set! state (list-ref r 4)) \
+             (list (list-ref r 0) (list-ref r 1) (list-ref r 2) (list-ref r 3))))",
+            ctx.args,
+            input(0),
+            input(1),
+        ))
+    }
+
+    fn view(&self) -> View {
+        View {
+            inputs: vec![
+                SocketDoc::new("tick", "tick duration in seconds"),
+                SocketDoc::new("cps", "a number or a pattern of numbers"),
+            ],
+            outputs: vec![
+                SocketDoc::new("span", "the cycles of this tick"),
+                SocketDoc::new("number", "seconds at the start of the span"),
+                SocketDoc::new("segments", "the (start end cps) segments of the span"),
+                SocketDoc::new("number", "cps at the start of the span"),
+            ],
+            ..View::default()
+        }
+    }
+
+    /// A clock placed at cycle 0. It starts on its first tick.
+    fn init_state(&self) -> Option<Datum> {
+        Some(Datum::Map(vec![(CYCLE.into(), Datum::I64(0))]))
     }
 }
 
@@ -478,6 +544,7 @@ pub fn builtins() -> Vec<gantz_core::Builtin> {
         builtin(LENSECS, gantz_nodedef::node_data(&Plensecs::default())),
         builtin(GATE, gantz_nodedef::node_data(&SchedGate::default())),
         builtin(SPLIT, gantz_nodedef::node_data(&SchedSplit::default())),
+        builtin(WINDOW, gantz_nodedef::node_data(&Pwindow::default())),
         builtin(
             crate::plot::KEYWORD,
             gantz_nodedef::node_data(&crate::Pplot::default()),
