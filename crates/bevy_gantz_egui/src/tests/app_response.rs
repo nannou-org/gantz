@@ -125,11 +125,20 @@ fn removing_a_name_keeps_its_open_head() {
 }
 
 #[test]
-fn a_new_graph_opens() {
+fn a_new_graph_opens_with_its_graph_cached() {
     let mut app = app();
     assert!(open_heads(&mut app).is_empty());
     dispatch(&mut app, gantz_egui::NewGraph);
-    assert_eq!(open_heads(&mut app).len(), 1);
+    let heads = open_heads(&mut app);
+    assert_eq!(heads.len(), 1);
+    let world = app.world();
+    let commit = world.resource::<Registry>().head_commit(&heads[0]).unwrap();
+    assert!(
+        world
+            .resource::<crate::GraphCache>()
+            .get(&commit.graph)
+            .is_some()
+    );
 }
 
 #[test]

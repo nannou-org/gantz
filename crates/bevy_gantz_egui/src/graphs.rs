@@ -1,6 +1,6 @@
 //! Graph-level actions from the Graphs and Graph Config panes.
 
-use crate::ForApp;
+use crate::{ForApp, GraphCache, NodeCodecRes, refresh_cache};
 use bevy_ecs::prelude::*;
 use bevy_gantz::Registry;
 use bevy_gantz::head;
@@ -11,9 +11,12 @@ use gantz_core::node::state;
 pub(crate) fn on_new_graph(
     _trigger: On<ForApp<gantz_egui::NewGraph>>,
     mut registry: ResMut<Registry>,
+    mut cache: ResMut<GraphCache>,
+    codec: Res<NodeCodecRes>,
     mut cmds: Commands,
 ) {
     let new_head = registry.init_head(bevy_gantz::timestamp());
+    refresh_cache(&registry, &mut cache, &codec.0);
     cmds.trigger(head::OpenEvent(new_head));
 }
 
