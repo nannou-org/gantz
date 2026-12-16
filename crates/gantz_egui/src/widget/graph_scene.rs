@@ -1115,19 +1115,8 @@ fn nodes(
 
     show_socket_doc(ui, &socket_hovers);
 
-    // Reset state by removing it, then re-registering the graph.
-    // Registration is idempotent and re-initialises any missing state.
-    // Registration needs typed nodes, so the graph reifies transiently.
-    if !nodes_to_reset.is_empty() {
-        for n_id in nodes_to_reset {
-            if graph.node_weight(n_id).is_some() {
-                let _ = gantz_core::node::state::remove_value(vm, &[n_id.index()]);
-            }
-        }
-        match codec.reify_graph(graph) {
-            Ok(g) => gantz_core::graph::register(&get_node, &g, &[], vm),
-            Err(e) => log::error!("cannot re-register graph after node reset: {e}"),
-        }
+    for n_id in nodes_to_reset {
+        reset_node(&get_node, codec, graph, instances, vm, n_id);
     }
 
     // A node-menu auto-layout or align click applies on the next pass by
@@ -1140,6 +1129,40 @@ fn nodes(
     }
 
     node_responses
+}
+
+/// Reset the selected node and its nested state. Resolve the current weight
+/// before removing state in case the selection includes a placeholder.
+fn reset_node(
+    get_node: node::GetNode<'_>,
+    codec: &NodeCodec,
+    graph: &DataGraph,
+    instances: &mut NodeInstances,
+    vm: &mut Engine,
+    n: NodeIndex,
+) {
+    let Some(weight) = graph.node_weight(n) else {
+        return;
+    };
+    let ix = n.index();
+    let inst = match instances.get_or_reify(codec, ix, weight) {
+        Ok(inst) => inst,
+        Err(e) => {
+            log::warn!("cannot reset node {ix}: {e}");
+            return;
+        }
+    };
+    let path = [ix];
+    if let Err(e) = node::state::remove_value(vm, &path) {
+        log::error!("cannot remove state for node {ix}: {e}");
+        return;
+    }
+    let inputs: Vec<_> = graph
+        .edges_directed(n, petgraph::Direction::Incoming)
+        .map(|edge| (edge.source().index(), *edge.weight()))
+        .collect();
+    let ctx = gantz_core::visit::Ctx::new(get_node, &path, &inputs);
+    node::register(ctx, &*inst.node, vm);
 }
 
 /// The socket counts an opaque unknown-tag placeholder node presents. They
@@ -1801,6 +1824,74 @@ mod tests {
         assert_eq!(diagnostic_node_at_level(&[3, 2], &[4]), None);
         assert_eq!(diagnostic_node_at_level(&[], &[]), None);
         assert_eq!(diagnostic_node_at_level(&[3], &[3]), None);
+    }
+
+    #[test]
+    fn reset_uses_the_current_weight_and_preserves_unknown_state() {
+        use crate::node::{NodeCodec, NodeInstances, Number, kind};
+        use gantz_core::{data::erase_node_typed, node::state};
+        let codec = NodeCodec::new(Default::default(), [kind::<Number>()]);
+        let mut instances = NodeInstances::default();
+        let mut graph = gantz_ca::DataGraph::default();
+        let mut number = Number::default();
+        let target = graph.add_node(erase_node_typed(&number).unwrap());
+        let unknown = graph.add_node(graph[target].clone());
+        for ix in [target, unknown] {
+            instances
+                .get_or_reify(&codec, ix.index(), &graph[ix])
+                .unwrap();
+        }
+        number.set_init(Some(42.0));
+        graph[target] = erase_node_typed(&number).unwrap();
+        graph[unknown].tag = "Unknown".into();
+
+        let mut vm = steel::steel_vm::engine::Engine::new_base();
+        vm.register_value(gantz_core::ROOT_STATE, steel::SteelVal::empty_hashmap());
+        for ix in [target, unknown] {
+            state::update(&mut vm, &[ix.index()], 1.0).unwrap();
+            super::reset_node(&|_| None, &codec, &graph, &mut instances, &mut vm, ix);
+        }
+        assert_eq!(
+            state::extract::<f64>(&vm, &[target.index()]).unwrap(),
+            Some(42.0)
+        );
+        assert_eq!(
+            state::extract::<f64>(&vm, &[unknown.index()]).unwrap(),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn reset_registers_only_the_selected_subtree() {
+        use gantz_core::{
+            Node,
+            data::erase_node_typed,
+            node::{self, state},
+        };
+        let mut child = node::graph::Graph::default();
+        child.add_node(crate::node::Number::default());
+        let addr = gantz_ca::ContentAddr::from([1; 32]);
+        let get_node = |ca: &gantz_ca::ContentAddr| (*ca == addr).then_some(&child as &dyn Node);
+        let named = gantz_edit::NamedRef::new("child".parse().unwrap(), node::Ref::new(addr));
+        let mut graph = gantz_ca::DataGraph::default();
+        let sibling = graph.add_node(erase_node_typed(&named).unwrap());
+        let target = graph.add_node(erase_node_typed(&named).unwrap());
+        let mut vm = steel::steel_vm::engine::Engine::new_base();
+        vm.register_value(gantz_core::ROOT_STATE, steel::SteelVal::empty_hashmap());
+        state::update(&mut vm, &[target.index(), 0], 1.0).unwrap();
+        super::reset_node(
+            &get_node,
+            &crate::test_node::codec(),
+            &graph,
+            &mut crate::node::NodeInstances::default(),
+            &mut vm,
+            target,
+        );
+        assert_eq!(
+            state::extract::<f64>(&vm, &[target.index(), 0]).unwrap(),
+            Some(0.0)
+        );
+        assert!(!state::value_exists(&vm, &[sibling.index()]).unwrap());
     }
 
     /// Only an auto-layout or an align request reports a layout edit, and an
