@@ -82,7 +82,7 @@ type PathKey = (SessionId, ca::Name, Vec<node::Id>);
 struct PendingWrite {
     /// Every value written this window, oldest first. Bounded by
     /// [`MAX_BATCHED_WRITES`].
-    values: Vec<Datum>,
+    values: VecDeque<Datum>,
     /// The push-eval fused with these writes, when the node triggered one.
     eval: Option<Source>,
 }
@@ -124,7 +124,7 @@ pub struct InboundAction {
 /// Inbound ephemeral actions and the value-convergence bookkeeping.
 #[derive(Default, Resource)]
 pub struct ActionInbox {
-    queue: Vec<InboundAction>,
+    queue: VecDeque<InboundAction>,
     /// The newest applied `(timestamp, origin)` per node path. Reordered or
     /// concurrent value writes converge on the newest. Ties break by origin
     /// id.
@@ -136,9 +136,9 @@ impl ActionInbox {
     pub(crate) fn receive(&mut self, inbound: InboundAction) {
         if self.queue.len() >= INBOX_CAP {
             log::warn!("session action inbox full; dropping oldest");
-            self.queue.remove(0);
+            self.queue.pop_front();
         }
-        self.queue.push(inbound);
+        self.queue.push_back(inbound);
     }
 }
 
@@ -307,11 +307,11 @@ pub fn on_capture_write(
     // a push-eval can never re-fire an already-shipped eval.
     let key = (session, name, ev.write.path.clone());
     let pending = outbox.pending.entry(key).or_default();
-    pending.values.push(ev.write.value.clone());
-    if pending.values.len() > MAX_BATCHED_WRITES {
+    if pending.values.len() == MAX_BATCHED_WRITES {
         log::debug!("session write batch full; dropping the oldest value");
-        pending.values.remove(0);
+        pending.values.pop_front();
     }
+    pending.values.push_back(ev.write.value.clone());
     if rescued.is_some() {
         pending.eval = rescued;
     }
@@ -409,41 +409,18 @@ pub fn broadcast_actions(
         .cloned()
         .collect();
     for key in due {
-        let Some(PendingWrite { mut values, eval }) = outbox.pending.remove(&key) else {
-            continue;
-        };
-        let Some(last) = values.last().cloned() else {
+        let Some(PendingWrite { values, eval }) = outbox.pending.remove(&key) else {
             continue;
         };
         let (session, name, path) = key.clone();
         let Some(graph) = anchor(&name) else {
             continue;
         };
-        let summary = format!(
-            "set {path:?} = {}{}{}",
-            value_summary(&last),
-            match values.len() {
-                1 => String::new(),
-                n => format!(" (x{n})"),
-            },
-            if eval.is_some() { " +eval" } else { "" },
-        );
-        let mut action = Action::SetState {
-            path: path.clone(),
-            values: std::mem::take(&mut values),
-            eval: eval.clone(),
+        let values = Vec::from(values);
+        let Some(summary) = set_state_summary(&path, &values, eval.is_some()) else {
+            continue;
         };
-        if !send_fits(&action) {
-            // Degrade to the newest value alone rather than lose the window.
-            // A large `Str` or `List` value can overflow the envelope even
-            // alone. That final drop keeps its warning.
-            log::debug!("session write batch oversized; coalescing to the newest value");
-            action = Action::SetState {
-                path,
-                values: vec![last],
-                eval,
-            };
-        }
+        let action = Action::SetState { path, values, eval };
         if send(
             handle,
             &mut outbox,
@@ -460,9 +437,19 @@ pub fn broadcast_actions(
     }
 }
 
-/// Whether the encoded action fits the gossip envelope's size cap.
-fn send_fits(action: &Action) -> bool {
-    proto::encode(action).len() <= proto::MAX_ACTION_DATA
+/// Only an oversized batch needs a second encoding. Keep its newest value
+/// and any fused eval. `send` drops it if that value alone is too large.
+fn encode_action(mut action: Action) -> Vec<u8> {
+    let data = proto::encode(&action);
+    if data.len() > proto::MAX_ACTION_DATA
+        && let Action::SetState { values, .. } = &mut action
+        && values.len() > 1
+    {
+        log::debug!("session write batch oversized; coalescing to the newest value");
+        values.drain(..values.len() - 1);
+        return proto::encode(&action);
+    }
+    data
 }
 
 /// Encode and broadcast one action. Returns whether it shipped.
@@ -478,7 +465,7 @@ fn send(
     action: Action,
     summary: String,
 ) -> bool {
-    let data = proto::encode(&action);
+    let data = encode_action(action);
     if data.len() > proto::MAX_ACTION_DATA {
         log::warn!(
             "dropping oversized session action for '{name}' ({} bytes > {})",
@@ -529,7 +516,7 @@ pub fn apply_remote_actions(
     identity: Option<Res<CollabIdentity>>,
     registry: Res<Registry>,
     mut inbox: ResMut<ActionInbox>,
-    mut vms: NonSendMut<head::HeadVms>,
+    vms: NonSend<head::HeadVms>,
     open: Query<(Entity, &head::HeadRef), With<head::OpenHead>>,
     mut activity: ResMut<ActionLog>,
     mut cmds: Commands,
@@ -539,9 +526,11 @@ pub fn apply_remote_actions(
     }
     let self_id = identity.as_ref().map(|i| i.0.peer_id());
     let now = Instant::now();
-    let mut retry = Vec::new();
-    let queue = std::mem::take(&mut inbox.queue);
-    for inbound in queue {
+    // Reuse the queue. Retries at the back wait until the next pass.
+    for _ in 0..inbox.queue.len() {
+        let Some(inbound) = inbox.queue.pop_front() else {
+            break;
+        };
         // Gossip broadcasts do not self-deliver. Guard anyway.
         if Some(inbound.origin) == self_id {
             continue;
@@ -550,7 +539,7 @@ pub fn apply_remote_actions(
         let anchor = registry.head_commit(&head).map(|c| c.graph);
         if anchor != Some(inbound.graph) {
             if now.duration_since(inbound.received) < RETRY_DEADLINE {
-                retry.push(inbound);
+                inbox.queue.push_back(inbound);
             } else {
                 log::debug!(
                     "dropping session action for '{}': graph anchor mismatch",
@@ -567,7 +556,7 @@ pub fn apply_remote_actions(
         else {
             continue;
         };
-        let Some(vm) = vms.get_mut(&entity) else {
+        let Some(vm) = vms.get(&entity) else {
             continue;
         };
         let action: Action = match proto::decode(&inbound.data) {
@@ -577,25 +566,9 @@ pub fn apply_remote_actions(
                 continue;
             }
         };
-        let node_count = registry.head_graph(&head).map(|g| g.node_count());
-        match action {
+        let summary = match action {
             Action::SetState { path, values, eval } => {
-                let Some(last) = values.last() else {
-                    continue;
-                };
-                // Last-write-wins per path on the batch's stamp.
-                let key = (inbound.session, inbound.name.clone(), path.clone());
-                let stamp = (inbound.timestamp, inbound.origin);
-                if inbox
-                    .last_applied
-                    .get(&key)
-                    .is_some_and(|&(ts, origin)| (ts, origin.0) >= (stamp.0, stamp.1.0))
-                {
-                    continue;
-                }
-                // Anchor equality already guarantees the path came from a
-                // real node of this graph. The root index bound-check is
-                // defense in depth.
+                let node_count = registry.head_graph(&head).map(|g| g.node_count());
                 if path
                     .first()
                     .zip(node_count)
@@ -603,77 +576,83 @@ pub fn apply_remote_actions(
                 {
                     continue;
                 }
-                let summary = format!(
-                    "set {path:?} = {}{}{}",
-                    value_summary(last),
-                    match values.len() {
-                        1 => String::new(),
-                        n => format!(" (x{n})"),
-                    },
-                    if eval.is_some() { " +eval" } else { "" },
-                );
-                let entrypoint = eval
-                    .map(|src| gantz_egui::action::entrypoint([src]))
-                    .filter(|ep| entry_fn_exists(vm, ep));
-                // Replay the batch through the command queue. Writes are
-                // queued world closures and evals are triggers. FIFO command
-                // application interleaves them, so each eval observes its own
-                // step's value. A direct write here would land before every
-                // deferred eval fired and collapse every step onto the final
-                // value.
-                for value in values {
-                    let path = path.clone();
-                    cmds.queue(move |world: &mut World| {
-                        let mut vms = world.non_send_mut::<head::HeadVms>();
-                        let Some(vm) = vms.0.get_mut(&entity) else {
-                            return;
-                        };
-                        if let Err(e) = gantz_core::node::state::update_value(
-                            vm,
-                            &path,
-                            gantz_core::datum::to_steel(&value),
-                        ) {
-                            log::warn!("failed to apply remote state write: {e}");
-                        }
-                    });
-                    if let Some(ep) = &entrypoint {
-                        // A remote push fires now on this peer's clock, like
-                        // a local push.
-                        cmds.trigger(EvalEntryEvent {
-                            head: entity,
-                            entrypoint: ep.clone(),
-                            time: None,
-                        });
-                    }
+                let key = (inbound.session, inbound.name.clone(), path);
+                let stamp = (inbound.timestamp, inbound.origin);
+                if inbox
+                    .last_applied
+                    .get(&key)
+                    .is_some_and(|&prev| prev >= stamp)
+                {
+                    continue;
                 }
+                let Some(summary) = apply_set_state(vm, entity, &key.2, values, eval, &mut cmds)
+                else {
+                    continue;
+                };
                 inbox.last_applied.insert(key, stamp);
-                activity.push(ActionLogEntry {
-                    timestamp: inbound.timestamp,
-                    session: inbound.session,
-                    peer: Some(inbound.origin),
-                    name: inbound.name,
-                    summary,
-                });
+                summary
             }
             Action::Eval { sources } => {
                 let summary = format!("eval {}", sources_summary(&sources));
                 let ep = gantz_egui::action::entrypoint(sources);
-                if trigger_guarded_eval(vm, entity, ep, &mut cmds) {
-                    activity.push(ActionLogEntry {
-                        timestamp: inbound.timestamp,
-                        session: inbound.session,
-                        peer: Some(inbound.origin),
-                        name: inbound.name,
-                        summary,
-                    });
+                if !trigger_guarded_eval(vm, entity, ep, &mut cmds) {
+                    continue;
                 }
+                summary
             }
             Action::Custom { tag, .. } => {
                 log::debug!("dropping custom session action '{tag}': no codec routed");
+                continue;
             }
+        };
+        activity.push(ActionLogEntry {
+            timestamp: inbound.timestamp,
+            session: inbound.session,
+            peer: Some(inbound.origin),
+            name: inbound.name,
+            summary,
+        });
+    }
+}
+
+fn apply_set_state(
+    vm: &steel::steel_vm::engine::Engine,
+    entity: Entity,
+    path: &[node::Id],
+    values: Vec<Datum>,
+    eval: Option<Source>,
+    cmds: &mut Commands,
+) -> Option<String> {
+    let summary = set_state_summary(path, &values, eval.is_some())?;
+    let entrypoint = eval
+        .map(|src| gantz_egui::action::entrypoint([src]))
+        .filter(|ep| entry_fn_exists(vm, ep));
+    // Queue each write immediately before its eval. Direct writes would
+    // leave every deferred eval reading the final value of the batch.
+    for value in values {
+        let path = path.to_vec();
+        cmds.queue(move |world: &mut World| {
+            let mut vms = world.non_send_mut::<head::HeadVms>();
+            let Some(vm) = vms.0.get_mut(&entity) else {
+                return;
+            };
+            if let Err(e) = gantz_core::node::state::update_value(
+                vm,
+                &path,
+                gantz_core::datum::to_steel(&value),
+            ) {
+                log::warn!("failed to apply remote state write: {e}");
+            }
+        });
+        if let Some(ep) = &entrypoint {
+            cmds.trigger(EvalEntryEvent {
+                head: entity,
+                entrypoint: ep.clone(),
+                time: None,
+            });
         }
     }
-    inbox.queue = retry;
+    Some(summary)
 }
 
 /// Whether the entrypoint's generated entry fn exists in the VM. A
@@ -708,6 +687,16 @@ fn trigger_guarded_eval(
     true
 }
 
+fn set_state_summary(path: &[node::Id], values: &[Datum], has_eval: bool) -> Option<String> {
+    let last = value_summary(values.last()?);
+    let count = match values.len() {
+        1 => String::new(),
+        n => format!(" (x{n})"),
+    };
+    let eval = if has_eval { " +eval" } else { "" };
+    Some(format!("set {path:?} = {last}{count}{eval}"))
+}
+
 /// A compact display form for a value in log and history lines.
 pub(crate) fn value_summary(value: &Datum) -> String {
     match value {
@@ -737,7 +726,9 @@ pub(crate) fn sources_summary(sources: &[Source]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy_ecs::system::RunSystemOnce;
     use gantz_core::compile::entrypoint::{Entrypoint, EvalKind, EvalSource};
+    use steel::{SteelVal, steel_vm::engine::Engine};
 
     /// A capture world with one open session head. Returns the world, the
     /// head entity and the outbox key parts.
@@ -826,6 +817,116 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inbox_keeps_the_newest_actions_in_delivery_order() {
+        let mut inbox = ActionInbox::default();
+        let action = inbound(SessionId::generate());
+        for seq in 0..INBOX_CAP as u64 + 2 {
+            inbox.receive(InboundAction {
+                seq,
+                ..action.clone()
+            });
+        }
+        assert!(
+            inbox
+                .queue
+                .iter()
+                .map(|a| a.seq)
+                .eq(2..INBOX_CAP as u64 + 2)
+        );
+    }
+
+    #[test]
+    fn only_oversized_batches_coalesce_and_keep_the_fused_eval() {
+        let action = |values| Action::SetState {
+            path: vec![0],
+            values,
+            eval: single_push_source(&push_entrypoint(&[0])),
+        };
+        let small = action(vec![Datum::I64(1), Datum::I64(2)]);
+        assert_eq!(encode_action(small.clone()), proto::encode(&small));
+
+        let large = Datum::Str("x".repeat(proto::MAX_ACTION_DATA));
+        let batch = action(vec![large.clone(), Datum::I64(2)]);
+        assert_eq!(
+            encode_action(batch),
+            proto::encode(&action(vec![Datum::I64(2)]))
+        );
+        assert!(encode_action(action(vec![large])).len() > proto::MAX_ACTION_DATA);
+    }
+
+    #[test]
+    fn reordered_batches_replay_each_accepted_step_before_its_eval() {
+        #[derive(Default, Resource)]
+        struct Observed(Vec<isize>);
+
+        let (mut world, head, session, name) = capture_world();
+        world.entity_mut(head).insert(head::OpenHead);
+        world.init_resource::<Registry>();
+        world.init_resource::<ActionInbox>();
+        world.init_resource::<ActionLog>();
+        world.init_resource::<Observed>();
+        world.add_observer(
+            |event: On<EvalEntryEvent>, vms: NonSend<head::HeadVms>, mut seen: ResMut<Observed>| {
+                let vm = &vms[&event.event().head];
+                seen.0
+                    .push(node::state::extract(vm, &[0]).unwrap().unwrap());
+            },
+        );
+        let ep = push_entrypoint(&[0]);
+        let mut vm = Engine::new_base();
+        vm.register_value(gantz_core::ROOT_STATE, SteelVal::empty_hashmap());
+        vm.register_value(
+            &gantz_core::compile::entry_fn_name(&ep.id()),
+            SteelVal::Void,
+        );
+        let mut vms = head::HeadVms::default();
+        vms.0.insert(head, vm);
+        world.insert_non_send(vms);
+
+        let mut graph = ca::DataGraph::default();
+        graph.add_node(ca::NodeData::new("Num", Datum::Null));
+        let addr = ca::graph_addr(&graph);
+        let batch = |timestamp, peer, values: &[i64]| InboundAction {
+            timestamp,
+            origin: PeerId([peer; 32]),
+            graph: addr,
+            data: proto::encode(&Action::SetState {
+                path: vec![0],
+                values: values.iter().copied().map(Datum::I64).collect(),
+                eval: single_push_source(&ep),
+            }),
+            ..inbound(session)
+        };
+        let mut inbox = world.resource_mut::<ActionInbox>();
+        inbox.receive(batch(42, 1, &[1, 2]));
+        inbox.receive(batch(41, 2, &[3]));
+        world.run_system_once(apply_remote_actions).unwrap();
+        assert_eq!(world.resource::<ActionInbox>().queue.len(), 2);
+        assert!(world.resource::<Observed>().0.is_empty());
+
+        world.resource_mut::<Registry>().commit_graph_to_name(
+            Duration::ZERO,
+            addr,
+            || graph,
+            &name,
+        );
+        world.run_system_once(apply_remote_actions).unwrap();
+        assert_eq!(world.resource::<Observed>().0, [1, 2]);
+
+        let mut inbox = world.resource_mut::<ActionInbox>();
+        inbox.receive(batch(42, 1, &[4]));
+        inbox.receive(batch(42, 2, &[5]));
+        inbox.receive(batch(44, 2, &[]));
+        inbox.receive(batch(43, 1, &[6]));
+        world.run_system_once(apply_remote_actions).unwrap();
+        assert_eq!(world.resource::<Observed>().0, [1, 2, 5, 6]);
+        assert!(world.resource::<ActionInbox>().queue.is_empty());
+        let mut entries = world.resource::<ActionLog>().entries();
+        assert_eq!(entries.next().unwrap().summary, "set [0] = 2 (x2) +eval");
+        assert_eq!(entries.count(), 2);
+    }
+
     // During a drag, rate limiting can hold an unshipped pending while the
     // next frame's payloads arrive eval-first. The eval fuses into the held
     // pending. The frame's write must keep both the fused eval and the
@@ -889,9 +990,9 @@ mod tests {
         let key = (session, name, path);
         let pending = outbox.pending.get(&key).expect("a pending write");
         assert_eq!(pending.values.len(), MAX_BATCHED_WRITES);
-        assert_eq!(pending.values.first(), Some(&Datum::F64(2.0)));
+        assert_eq!(pending.values.front(), Some(&Datum::F64(2.0)));
         assert_eq!(
-            pending.values.last(),
+            pending.values.back(),
             Some(&Datum::F64((MAX_BATCHED_WRITES + 1) as f64))
         );
     }
