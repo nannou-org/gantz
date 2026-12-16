@@ -47,9 +47,9 @@
 //!
 //! # Summing
 //!
-//! Multiple edges into one dsp input sum via [`sum_signals`], as in
-//! [`derive_synthdefs`]. Every summand of a consumed input is classified as a
-//! `Feed`. The consumer materializes the resolved signals, in-region wires and
+//! Multiple edges into one dsp input sum via
+//! [`sum_signals`](crate::dsp::sum_signals), as in [`derive_synthdefs`].
+//! The consumer materializes the resolved signals, in-region wires and
 //! bus `In`s alike, then sums them. A multi-fed instance inlet sums inside the
 //! child template. The summand widths are part of the [`VariantKey`] and each
 //! summand gets its own [`BusKey::IfaceIn`] bus. A multi-fed root outlet
@@ -60,22 +60,19 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use petgraph::Direction;
-use petgraph::visit::EdgeRef;
-use plyphon::Rate;
-use plyphon::synthdef::{InputRef, SynthDef, UnitSpec};
+use plyphon::synthdef::SynthDef;
 
 use gantz_ca::ContentAddr;
 use gantz_core::node::graph::{Graph, NodeIx};
 
+use crate::compile::region::{
+    BusUnit, Endpoint, Feed, Regions, Source, Sources, part_order, resolved_sources,
+};
 use crate::compile::{
-    DeriveError, buffer_feed, content_def_name, derive_synthdefs, dsp_sinks, emit_local,
-    is_buffer_input, is_sink, merged_pull_order, structural_sig,
+    DeriveError, Derived, content_def_name, derive_synthdefs, dsp_sinks, is_buffer_input,
+    structural_sig,
 };
-use crate::dsp::{
-    BufferBinding, DspBuilder, FadeSink, Finished, GainRef, ParamBinding, PortShapes,
-    ScopeOutBinding, Signal, ToNodeDsp, record_port_shapes, sum_signals,
-};
+use crate::dsp::{BufferBinding, GainRef, ParamBinding, PortShapes, ScopeOutBinding, ToNodeDsp};
 use crate::flatten::Flat;
 
 /// A content-addressed shape identifying one template variant of a child
@@ -316,45 +313,33 @@ enum Kind {
     /// A buffer source. It joins no region and feeds no summand. Each region
     /// that reads it emits it itself.
     Local,
-    /// An instance marker with its `n_inlets` and `n_outlets`.
-    Instance(usize, usize),
-    /// A root inlet marker with its interface index.
+    /// An instance marker with its inlet count.
+    Instance(usize),
     Inlet(usize),
-    /// A root outlet marker with its interface index.
-    Outlet(usize),
+    Outlet,
 }
 
-/// Where a consumed input's signal comes from.
-enum Feed {
-    /// A same-region source, wired directly.
-    Wire(NodeIx, usize),
-    /// An external bus, an `In` keyed by `key`. Its write, if any, is owned
-    /// by `writer`.
-    Read {
-        key: BusKey,
-        writer: Option<PartId>,
-        /// For `Src` and `Bus` keys, the plain node and port whose output the
-        /// writer region must emit to the bus.
-        demand: Option<(NodeIx, usize)>,
-        /// The param path and label of the read-side bus-index param.
-        param_at: (Vec<usize>, String),
-    },
-    /// No source. Reads silence.
-    Silence,
-}
-
-/// A part of the template DAG.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+/// Ready regions precede ready instances. Both break ties in node order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum PartId {
     Region(usize),
-    Instance(usize),
+    Instance(NodeIx),
 }
 
-/// Per instance path and outlet, the number of summand buses the derived
-/// child template exports for that outlet in [`GraphTemplate::outlets`].
-/// Populated in part order, writers before readers, so a reader's `InstOut`
-/// expansion sees its instance's counts.
-type OutSummands = HashMap<(Vec<usize>, usize), usize>;
+struct TemplateCtx<'g, N> {
+    regions: Regions<'g, Flat<N>>,
+    kind: HashMap<NodeIx, Kind>,
+    inlets: &'g [Vec<usize>],
+    inlet_paths: HashMap<usize, Vec<usize>>,
+    outlet_ixs: HashMap<usize, NodeIx>,
+    // Filled in part order before any reader expands an instance outlet.
+    out_summands: HashMap<Source, usize>,
+}
+
+struct Plan {
+    order: Vec<PartId>,
+    writes: HashMap<usize, Vec<(BusKey, Source)>>,
+}
 
 /// Derive a [`GraphTemplate`] for `graph`, recursing into instance children
 /// per `resolve` and memoising them in `cache`.
@@ -439,12 +424,33 @@ where
     Ok(has)
 }
 
+fn template_region(
+    key: u64,
+    mut derived: Derived,
+    bus_writes: Vec<TemplateBus>,
+    bus_reads: Vec<TemplateBus>,
+) -> TemplateRegion {
+    let sig = structural_sig(&derived.def);
+    derived.def.name = content_def_name(sig);
+    TemplateRegion {
+        key,
+        sig,
+        def: Arc::new(derived.def),
+        params: derived.params,
+        monitors: derived.monitors,
+        gains: derived.gains,
+        buffers: derived.buffers,
+        bus_writes,
+        bus_reads,
+        shapes: derived.shapes,
+    }
+}
+
 /// The template derivation. It classifies vertices, computes reach, assigns
 /// stages, cuts per-stage regions, orders the part DAG and derives each part
 /// with its bus wiring. `inlets` and `outlets_consumed` describe the
 /// interface shape the enclosing graph observes. For the head they are all
 /// unconnected and unconsumed.
-#[allow(clippy::too_many_lines)]
 fn derive_parts<N>(
     graph: &Graph<Flat<N>>,
     out_channels: usize,
@@ -467,9 +473,6 @@ where
         let parts = regions
             .into_iter()
             .map(|r| {
-                let mut def = r.derived.def;
-                let sig = structural_sig(&def);
-                def.name = content_def_name(sig);
                 let to_template = |b: crate::compile::BusBinding| TemplateBus {
                     key: match b.output {
                         None => BusKey::Bus(b.node_path),
@@ -482,18 +485,12 @@ where
                     unit: b.unit,
                     param: b.param,
                 };
-                Part::Region(TemplateRegion {
-                    key: r.key,
-                    sig,
-                    def: Arc::new(def),
-                    params: r.derived.params,
-                    monitors: r.derived.monitors,
-                    gains: r.derived.gains,
-                    buffers: r.derived.buffers,
-                    bus_writes: r.bus_writes.into_iter().map(to_template).collect(),
-                    bus_reads: r.bus_reads.into_iter().map(to_template).collect(),
-                    shapes: r.derived.shapes,
-                })
+                Part::Region(template_region(
+                    r.key,
+                    r.derived,
+                    r.bus_writes.into_iter().map(to_template).collect(),
+                    r.bus_reads.into_iter().map(to_template).collect(),
+                ))
             })
             .collect();
         return Ok(GraphTemplate {
@@ -502,9 +499,62 @@ where
         });
     }
 
-    // Classify every derivation-relevant vertex.
+    let (mut ctx, seeds) = analyse(graph, inlets, outlets_consumed, resolve)?;
+    let Plan { order, writes } = plan(&ctx, &seeds)?;
+    let mut widths = HashMap::new();
+    for (inlet, ws) in inlets.iter().enumerate() {
+        for (summand, &w) in ws.iter().enumerate() {
+            widths.insert(BusKey::IfaceIn { inlet, summand }, w);
+        }
+    }
+    let mut parts = Vec::with_capacity(order.len());
+    for p in order {
+        parts.push(match p {
+            PartId::Region(c) => Part::Region(derive_region(
+                &ctx,
+                out_channels,
+                c,
+                writes.get(&c).map(Vec::as_slice).unwrap_or_default(),
+                &mut widths,
+            )),
+            PartId::Instance(inst) => Part::Instance(derive_instance(
+                &mut ctx,
+                inst,
+                out_channels,
+                resolve,
+                cache,
+                deriving,
+                &mut widths,
+            )?),
+        });
+    }
+    let outlets = outlets_consumed
+        .iter()
+        .enumerate()
+        .map(|(j, &consumed)| {
+            if !consumed {
+                return Vec::new();
+            }
+            let Some(o) = ctx.outlet_ixs.get(&j) else {
+                return Vec::new();
+            };
+            interface_buses(&ctx, &ctx.regions.srcs[o][0], &widths).collect()
+        })
+        .collect();
+    Ok(GraphTemplate { parts, outlets })
+}
+
+fn analyse<'g, N: ToNodeDsp>(
+    graph: &'g Graph<Flat<N>>,
+    inlets: &'g [Vec<usize>],
+    outlets_consumed: &[bool],
+    resolve: &InstanceResolve<'_, N>,
+) -> Result<(TemplateCtx<'g, N>, Vec<NodeIx>), DeriveError> {
+    let sinks = dsp_sinks(graph);
+    let mut seeds = sinks.clone();
+    let mut memo = HashMap::new();
+    let mut stack = Vec::new();
     let mut kind: HashMap<NodeIx, Kind> = HashMap::new();
-    let mut instance_ixs: Vec<NodeIx> = Vec::new();
     let mut inlet_paths: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut outlet_ixs: HashMap<usize, NodeIx> = HashMap::new();
     for n in graph.node_indices() {
@@ -522,32 +572,31 @@ where
                 }
             }
             Flat::Instance {
-                n_inlets,
-                n_outlets,
-                ..
+                n_inlets, child_ca, ..
             } => {
-                kind.insert(n, Kind::Instance(*n_inlets, *n_outlets));
-                instance_ixs.push(n);
+                kind.insert(n, Kind::Instance(*n_inlets));
+                if child_has_sink(child_ca, resolve, &mut memo, &mut stack)? {
+                    seeds.push(n);
+                }
             }
             Flat::Inlet { index, path } => {
                 kind.insert(n, Kind::Inlet(*index));
                 inlet_paths.insert(*index, path.clone());
             }
             Flat::Outlet { index, .. } => {
-                kind.insert(n, Kind::Outlet(*index));
+                kind.insert(n, Kind::Outlet);
                 outlet_ixs.insert(*index, n);
             }
         }
     }
     let n_dsp_in = |n: NodeIx| -> usize {
         match kind.get(&n) {
-            Some(Kind::Plain) | Some(Kind::Boundary) => match &graph[n] {
-                Flat::Node { node, .. } => node.to_node_dsp().map_or(0, |d| d.n_dsp_inputs()),
-                _ => 0,
-            },
-            Some(Kind::Instance(n_in, _)) => *n_in,
-            Some(Kind::Outlet(_)) => 1,
-            Some(Kind::Inlet(_)) | Some(Kind::Local) | None => 0,
+            Some(Kind::Plain | Kind::Boundary) => {
+                graph[n].to_node_dsp().map_or(0, |d| d.n_dsp_inputs())
+            }
+            Some(Kind::Instance(n_in)) => *n_in,
+            Some(Kind::Outlet) => 1,
+            _ => 0,
         }
     };
     // Whether dsp input `ix` of `n` is a buffer input. Its feed resolves per
@@ -566,750 +615,286 @@ where
         )
     };
 
-    // Seeds: plain sinks, instances whose child transitively holds a sink,
-    // and consumed root outlets.
-    let mut seeds: Vec<NodeIx> = dsp_sinks(graph);
-    {
-        let mut memo = HashMap::new();
-        let mut stack = Vec::new();
-        for &inst in &instance_ixs {
-            if let Flat::Instance { child_ca, .. } = &graph[inst] {
-                if child_has_sink(child_ca, resolve, &mut memo, &mut stack)? {
-                    seeds.push(inst);
-                }
-            }
-        }
-    }
     for (j, &consumed) in outlets_consumed.iter().enumerate() {
-        if consumed {
-            if let Some(&o) = outlet_ixs.get(&j) {
-                seeds.push(o);
-            }
+        if consumed && let Some(&o) = outlet_ixs.get(&j) {
+            seeds.push(o);
         }
     }
     if seeds.is_empty() {
         return Err(DeriveError::NoSink);
     }
 
-    // Reach: backward from the seeds through dsp inputs.
-    let mut reach: HashSet<NodeIx> = seeds.iter().copied().collect();
-    let mut stack: Vec<NodeIx> = seeds.clone();
-    while let Some(n) = stack.pop() {
-        let n_in = n_dsp_in(n);
-        for e in graph.edges_directed(n, Direction::Incoming) {
-            let input_ix = e.weight().input.0 as usize;
-            if input_ix < n_in
-                && !buffer_in(n, input_ix)
-                && is_source_kind(e.source())
-                && reach.insert(e.source())
-            {
-                stack.push(e.source());
-            }
+    let srcs = resolved_sources(graph, &seeds, n_dsp_in, buffer_in, is_source_kind);
+    let stage = stages(&srcs, &kind)?;
+    let regions = Regions::new(
+        graph,
+        srcs,
+        sinks,
+        |n| (kind[&n] == Kind::Plain).then(|| stage[&n]),
+        |n| kind[&n] == Kind::Boundary,
+    );
+    let ctx = TemplateCtx {
+        regions,
+        kind,
+        inlets,
+        inlet_paths,
+        outlet_ixs,
+        out_summands: HashMap::new(),
+    };
+    Ok((ctx, seeds))
+}
+
+/// Only a cycle through an instance makes staging impossible. All other
+/// members of a strongly connected component share a stage.
+fn stages(
+    srcs: &Sources,
+    kind: &HashMap<NodeIx, Kind>,
+) -> Result<HashMap<NodeIx, usize>, DeriveError> {
+    let mut temp = petgraph::graph::DiGraph::<NodeIx, (), usize>::default();
+    let mut to_temp: HashMap<NodeIx, petgraph::graph::NodeIndex<usize>> = HashMap::new();
+    let mut ordered: Vec<NodeIx> = srcs.keys().copied().collect();
+    ordered.sort();
+    for &n in &ordered {
+        to_temp.insert(n, temp.add_node(n));
+    }
+    for &n in &ordered {
+        for &(s, _) in srcs[&n].iter().flatten() {
+            temp.add_edge(to_temp[&s], to_temp[&n], ());
         }
     }
-
-    // Summand sources per dsp input, reach-filtered. Every edge into an input
-    // is a summand and an empty list is an unconnected input. Summands sort by
-    // source path and output port, so derivation is independent of edge
-    // insertion order.
-    let srcs: HashMap<NodeIx, Vec<Vec<(NodeIx, usize)>>> = reach
-        .iter()
-        .map(|&n| {
-            let n_in = n_dsp_in(n);
-            let mut inputs: Vec<Vec<(NodeIx, usize)>> = vec![Vec::new(); n_in];
-            for e in graph.edges_directed(n, Direction::Incoming) {
-                let input_ix = e.weight().input.0 as usize;
-                let s = e.source();
-                if input_ix < n_in
-                    && !buffer_in(n, input_ix)
-                    && reach.contains(&s)
-                    && is_source_kind(s)
-                {
-                    inputs[input_ix].push((s, e.weight().output.0 as usize));
+    let sccs = petgraph::algo::tarjan_scc(&temp);
+    let mut scc_of: HashMap<NodeIx, usize> = HashMap::new();
+    for (i, scc) in sccs.iter().enumerate() {
+        for &t in scc {
+            scc_of.insert(temp[t], i);
+        }
+    }
+    let mut stage: HashMap<NodeIx, usize> = HashMap::new();
+    let mut scc_stage: HashMap<usize, usize> = HashMap::new();
+    // `tarjan_scc` returns SCCs in reverse topological order.
+    for (i, scc) in sccs.iter().enumerate().rev() {
+        let cyclic = scc.len() > 1
+            || scc
+                .iter()
+                .any(|&t| srcs[&temp[t]].iter().flatten().any(|&(s, _)| s == temp[t]));
+        if cyclic
+            && scc
+                .iter()
+                .any(|&t| matches!(kind.get(&temp[t]), Some(Kind::Instance(..))))
+        {
+            return Err(DeriveError::BusCycle);
+        }
+        let mut s = 0;
+        for &t in scc {
+            let n = temp[t];
+            for &(src, _) in srcs[&n].iter().flatten() {
+                let src_scc = scc_of[&src];
+                if src_scc != i {
+                    let bump = usize::from(matches!(kind.get(&src), Some(Kind::Instance(..))));
+                    s = s.max(scc_stage[&src_scc] + bump);
                 }
             }
-            for summands in &mut inputs {
-                summands.sort_by_cached_key(|&(s, port)| (graph[s].path().to_vec(), port));
-            }
-            (n, inputs)
-        })
-        .collect();
+        }
+        scc_stage.insert(i, s);
+        for &t in scc {
+            stage.insert(temp[t], s);
+        }
+    }
+    Ok(stage)
+}
 
-    // Stages, via the SCC condensation of the winning-edge graph. An SCC's
-    // members share a stage, so pure `~bus` cycles and in-region node cycles
-    // stay legal. Only an SCC containing an instance, a cycle through an
-    // instance, is an error.
-    let stage = {
-        let mut temp = petgraph::graph::DiGraph::<NodeIx, (), usize>::default();
-        let mut to_temp: HashMap<NodeIx, petgraph::graph::NodeIndex<usize>> = HashMap::new();
-        let mut ordered: Vec<NodeIx> = reach.iter().copied().collect();
-        ordered.sort();
-        for &n in &ordered {
-            to_temp.insert(n, temp.add_node(n));
+fn part_of<N>(ctx: &TemplateCtx<'_, N>, n: NodeIx) -> Option<PartId> {
+    match ctx.kind[&n] {
+        Kind::Plain => Some(PartId::Region(ctx.regions.comp[&n])),
+        Kind::Instance(_) => Some(PartId::Instance(n)),
+        _ => None,
+    }
+}
+
+fn region_bus<N>(ctx: &TemplateCtx<'_, N>, endpoint: Endpoint) -> BusKey {
+    let graph = ctx.regions.graph;
+    match endpoint.bus {
+        Some(b) => BusKey::Bus(graph[b].path().to_vec()),
+        None => BusKey::Src {
+            path: graph[endpoint.src.0].path().to_vec(),
+            output: endpoint.src.1,
+        },
+    }
+}
+
+/// Each consumed outlet requires its writers directly. Other consumers add
+/// dependencies to the part DAG. An instance always owns all its summands,
+/// even before the child template has determined their number.
+fn plan<N: ToNodeDsp>(ctx: &TemplateCtx<'_, N>, seeds: &[NodeIx]) -> Result<Plan, DeriveError> {
+    let mut roots: Vec<_> = seeds.iter().filter_map(|&s| part_of(ctx, s)).collect();
+    let mut deps: HashMap<PartId, HashSet<PartId>> = HashMap::new();
+    let mut writes: HashMap<usize, Vec<(BusKey, Source)>> = HashMap::new();
+    // The first consumer to demand a write fixes its position in the def.
+    for n in ctx.regions.graph.node_indices() {
+        let Some(inputs) = ctx.regions.srcs.get(&n) else {
+            continue;
+        };
+        let reader = part_of(ctx, n);
+        if reader.is_none() && ctx.kind[&n] != Kind::Outlet {
+            continue;
         }
-        for &n in &ordered {
-            for &(s, _) in srcs[&n].iter().flatten() {
-                temp.add_edge(to_temp[&s], to_temp[&n], ());
-            }
-        }
-        let sccs = petgraph::algo::tarjan_scc(&temp);
-        let mut scc_of: HashMap<NodeIx, usize> = HashMap::new();
-        for (i, scc) in sccs.iter().enumerate() {
-            for &t in scc {
-                scc_of.insert(temp[t], i);
-            }
-        }
-        let mut stage: HashMap<NodeIx, usize> = HashMap::new();
-        let mut scc_stage: HashMap<usize, usize> = HashMap::new();
-        // `tarjan_scc` returns SCCs in reverse topological order.
-        for (i, scc) in sccs.iter().enumerate().rev() {
-            let cyclic = scc.len() > 1
-                || scc
-                    .iter()
-                    .any(|&t| srcs[&temp[t]].iter().flatten().any(|&(s, _)| s == temp[t]));
-            if cyclic
-                && scc
-                    .iter()
-                    .any(|&t| matches!(kind.get(&temp[t]), Some(Kind::Instance(..))))
-            {
-                return Err(DeriveError::BusCycle);
-            }
-            let mut s = 0;
-            for &t in scc {
-                let n = temp[t];
-                for &(src, _) in srcs[&n].iter().flatten() {
-                    let src_scc = scc_of[&src];
-                    if src_scc != i {
-                        let bump = usize::from(matches!(kind.get(&src), Some(Kind::Instance(..))));
-                        s = s.max(scc_stage[&src_scc] + bump);
+        for &src in inputs.iter().flatten() {
+            for endpoint in ctx.regions.endpoints(src) {
+                let Some(writer) = part_of(ctx, endpoint.src.0) else {
+                    continue;
+                };
+                if let Some(r) = reader {
+                    if r == writer {
+                        continue;
+                    }
+                    deps.entry(r).or_default().insert(writer);
+                } else {
+                    roots.push(writer);
+                }
+                if let PartId::Region(c) = writer {
+                    let key = region_bus(ctx, endpoint);
+                    let list = writes.entry(c).or_default();
+                    if !list.iter().any(|(k, _)| *k == key) {
+                        list.push((key, endpoint.src));
                     }
                 }
             }
-            scc_stage.insert(i, s);
-            for &t in scc {
-                stage.insert(temp[t], s);
-            }
-        }
-        stage
-    };
-
-    // Regions are connected components of reachable Plain vertices over their
-    // winning dsp edges within a stage. A cross-stage edge never joins.
-    let mut comp: HashMap<NodeIx, usize> = HashMap::new();
-    let mut n_comps = 0;
-    let plain = |n: NodeIx| kind.get(&n) == Some(&Kind::Plain);
-    for start in graph.node_indices() {
-        if !reach.contains(&start) || !plain(start) || comp.contains_key(&start) {
-            continue;
-        }
-        let id = n_comps;
-        n_comps += 1;
-        comp.insert(start, id);
-        let mut stack = vec![start];
-        while let Some(n) = stack.pop() {
-            for &(s, _) in srcs[&n].iter().flatten() {
-                if plain(s) && stage[&s] == stage[&n] && comp.insert(s, id).is_none() {
-                    stack.push(s);
-                }
-            }
-            for e in graph.edges_directed(n, Direction::Outgoing) {
-                let t = e.target();
-                if !reach.contains(&t)
-                    || !plain(t)
-                    || comp.contains_key(&t)
-                    || stage[&t] != stage[&n]
-                {
-                    continue;
-                }
-                let input_ix = e.weight().input.0 as usize;
-                let among = srcs[&t]
-                    .get(input_ix)
-                    .is_some_and(|ss| ss.iter().any(|&(s, _)| s == n));
-                if among {
-                    comp.insert(t, id);
-                    stack.push(t);
-                }
-            }
         }
     }
-    let inst_part: HashMap<NodeIx, usize> = instance_ixs
-        .iter()
-        .filter(|n| reach.contains(n))
-        .enumerate()
-        .map(|(i, &n)| (n, i))
-        .collect();
-    let reachable_instances: Vec<NodeIx> = {
-        let mut v: Vec<NodeIx> = inst_part.keys().copied().collect();
-        v.sort_by_key(|n| inst_part[n]);
-        v
-    };
+    Ok(Plan {
+        order: part_order(roots, &deps)?,
+        writes,
+    })
+}
 
-    // `~bus` aliasing and sourcing, as in `derive_synthdefs`. A pure
-    // single-summand chain of boundaries keeps the effective-bus identity. A
-    // fanned-out chain lowers to its transitive endpoints, each a summand the
-    // consumer classifies as though wired directly.
-    let boundary = |n: NodeIx| kind.get(&n) == Some(&Kind::Boundary);
-    let effective = |b: NodeIx| -> NodeIx {
-        let mut cur = b;
-        let mut visited = HashSet::new();
-        while let Some(&[(s, _)]) = srcs[&cur].first().map(|v| v.as_slice()) {
-            if !boundary(s) || !visited.insert(cur) {
-                break;
+/// A boundary retains its identity only for a plain source. Instance and
+/// interface buses pass through it without a relay synth.
+fn feeds<N: ToNodeDsp>(
+    ctx: &TemplateCtx<'_, N>,
+    src: Source,
+    at: Option<usize>,
+) -> Vec<Feed<BusKey>> {
+    let mut result = Vec::new();
+    for endpoint in ctx.regions.endpoints(src) {
+        let (s, port) = endpoint.src;
+        match ctx.kind[&s] {
+            Kind::Plain if at == Some(ctx.regions.comp[&s]) => {
+                result.push(Feed::Wire(endpoint.src))
             }
-            cur = s;
-        }
-        cur
-    };
-    // The classic case. The effective bus's lone summand is a non-boundary
-    // source and every hop of the chain had exactly one. `None` means the
-    // chain fans out somewhere, is unsourced, or is a pure bus cycle.
-    let classic_source = |b: NodeIx| -> Option<(NodeIx, usize)> {
-        match srcs[&effective(b)].first().map(|v| v.as_slice()) {
-            Some(&[(s, port)]) if !boundary(s) => Some((s, port)),
-            _ => None,
-        }
-    };
-    // Every transitive non-boundary endpoint feeding `b`, in canonical order.
-    // Duplicates are kept since each is a summand. Empty means unsourced.
-    let bus_endpoints = |b: NodeIx| -> Vec<(NodeIx, usize)> {
-        let mut endpoints = Vec::new();
-        let mut visited = HashSet::new();
-        let mut stack = vec![b];
-        while let Some(cur) = stack.pop() {
-            if !visited.insert(cur) {
-                continue;
-            }
-            for &(s, port) in srcs[&cur].iter().flatten() {
-                match boundary(s) {
-                    true => stack.push(s),
-                    false => endpoints.push((s, port)),
-                }
-            }
-        }
-        endpoints.sort_by_cached_key(|&(s, port)| (graph[s].path().to_vec(), port));
-        endpoints
-    };
-
-    // Classify one direct, non-boundary source feeding a consumer. `at` is the
-    // consuming part. It is `None` for a root outlet or instance inlet, which
-    // belong to no part. An inlet source expands to one read per enclosing
-    // summand. An instance-outlet source expands to one read per summand in
-    // `out_summands`. Before the child is derived, or for a sourceless outlet,
-    // that is a lone silent read, which keeps the In-on-silent-bus shape.
-    let direct_feeds = |s: NodeIx,
-                        port: usize,
-                        at: Option<PartId>,
-                        out_summands: &HashMap<(Vec<usize>, usize), usize>|
-     -> Vec<Feed> {
-        match kind.get(&s) {
-            Some(Kind::Plain) => {
-                let writer = PartId::Region(comp[&s]);
-                if at == Some(writer) {
-                    vec![Feed::Wire(s, port)]
-                } else {
-                    vec![Feed::Read {
-                        key: BusKey::Src {
-                            path: graph[s].path().to_vec(),
-                            output: port,
-                        },
-                        writer: Some(writer),
-                        demand: Some((s, port)),
-                        param_at: (graph[s].path().to_vec(), format!("bus{port}")),
-                    }]
-                }
-            }
-            Some(Kind::Instance(..)) => {
-                let path = graph[s].path().to_vec();
-                let n = out_summands
-                    .get(&(path.clone(), port))
+            Kind::Plain => result.push(Feed::Read(region_bus(ctx, endpoint))),
+            Kind::Instance(_) => {
+                // An unconnected outlet still reads one silent bus.
+                let count = ctx
+                    .out_summands
+                    .get(&endpoint.src)
                     .copied()
                     .unwrap_or(1)
                     .max(1);
-                (0..n)
-                    .map(|summand| Feed::Read {
-                        key: BusKey::InstOut {
-                            path: path.clone(),
-                            outlet: port,
-                            summand,
-                        },
-                        writer: inst_part.get(&s).map(|&i| PartId::Instance(i)),
-                        demand: None,
-                        param_at: (
-                            path.clone(),
-                            summand_label(&format!("out{port}-bus"), summand),
-                        ),
-                    })
-                    .collect()
-            }
-            Some(Kind::Inlet(i)) => {
-                let summands = inlets.get(*i).map(Vec::as_slice).unwrap_or(&[]);
-                (0..summands.len())
-                    .map(|summand| Feed::Read {
-                        key: BusKey::IfaceIn { inlet: *i, summand },
-                        writer: None,
-                        demand: None,
-                        param_at: (
-                            inlet_paths.get(i).cloned().unwrap_or_default(),
-                            summand_label("bus", summand),
-                        ),
-                    })
-                    .collect()
-            }
-            _ => vec![Feed::Silence],
-        }
-    };
-    // Classify every read a summand source lowers to. A boundary is
-    // transparent. A pure single-summand chain to a cross-region plain source
-    // keys the bus, whose path is the user-facing identity. Any other chain
-    // lowers to its endpoints, each classified as though wired directly.
-    let feeds = |src: (NodeIx, usize),
-                 at: Option<PartId>,
-                 out_summands: &HashMap<(Vec<usize>, usize), usize>|
-     -> Vec<Feed> {
-        let (s, port) = src;
-        if !boundary(s) {
-            return direct_feeds(s, port, at, out_summands);
-        }
-        let eff = effective(s);
-        match classic_source(eff) {
-            Some((src, sport)) if kind.get(&src) == Some(&Kind::Plain) => {
-                let writer = PartId::Region(comp[&src]);
-                if at == Some(writer) {
-                    vec![Feed::Wire(src, sport)]
-                } else {
-                    vec![Feed::Read {
-                        key: BusKey::Bus(graph[eff].path().to_vec()),
-                        writer: Some(writer),
-                        demand: Some((src, sport)),
-                        param_at: (graph[eff].path().to_vec(), "bus".to_string()),
-                    }]
+                for summand in 0..count {
+                    result.push(Feed::Read(BusKey::InstOut {
+                        path: ctx.regions.graph[s].path().to_vec(),
+                        outlet: port,
+                        summand,
+                    }));
                 }
             }
-            _ => bus_endpoints(s)
-                .into_iter()
-                .flat_map(|(e, eport)| direct_feeds(e, eport, at, out_summands))
-                .collect(),
-        }
-    };
-
-    // Relations. Per-part external reads feed the DAG and the needed set.
-    // Per-region write demands feed derivation. Reads are gathered from every
-    // reachable consumer, that is region nodes, instance inlets and consumed
-    // outlets.
-    let mut reads: Vec<(Option<PartId>, BusKey, Option<PartId>)> = Vec::new();
-    let mut demands: HashMap<usize, Vec<(BusKey, (NodeIx, usize))>> = HashMap::new();
-    let mut demand = |writer: Option<PartId>, key: &BusKey, d: Option<(NodeIx, usize)>| {
-        if let (Some(PartId::Region(c)), Some(d)) = (writer, d) {
-            let list = demands.entry(c).or_default();
-            if !list.iter().any(|(k, _)| k == key) {
-                list.push((key.clone(), d));
-            }
-        }
-    };
-    // Summand counts are unknown before derivation, so the DAG pass expands
-    // `InstOut` reads against an empty map. That yields a single read, enough
-    // for the summand-agnostic reader/writer relations.
-    let no_summands = OutSummands::new();
-    for (&n, inputs) in &srcs {
-        let at = match kind.get(&n) {
-            Some(Kind::Plain) => Some(PartId::Region(comp[&n])),
-            Some(Kind::Instance(..)) => inst_part.get(&n).map(|&i| PartId::Instance(i)),
-            Some(Kind::Outlet(j)) => {
-                if !outlets_consumed.get(*j).copied().unwrap_or(false) {
-                    continue;
-                }
-                None
-            }
-            // Boundaries are transparent, their consumers resolve through
-            // their endpoints. Inlets consume nothing.
-            _ => continue,
-        };
-        for summands in inputs.iter() {
-            for &src in summands {
-                for f in feeds(src, at, &no_summands) {
-                    if let Feed::Read {
-                        key,
-                        writer,
-                        demand: d,
-                        ..
-                    } = f
-                    {
-                        demand(writer, &key, d);
-                        reads.push((at, key, writer));
-                    }
+            Kind::Inlet(inlet) => {
+                for summand in 0..ctx.inlets.get(inlet).map_or(0, Vec::len) {
+                    result.push(Feed::Read(BusKey::IfaceIn { inlet, summand }));
                 }
             }
+            Kind::Boundary | Kind::Outlet | Kind::Local => {}
         }
     }
-
-    // Needed parts are those holding seeds, grown through reads. A needed
-    // reader's writer is needed. A root outlet's reader is the enclosing
-    // graph, represented as `None` and always needed.
-    let mut needed: HashSet<PartId> = HashSet::new();
-    for &s in &seeds {
-        match kind.get(&s) {
-            Some(Kind::Plain) => {
-                needed.insert(PartId::Region(comp[&s]));
-            }
-            Some(Kind::Instance(..)) => {
-                if let Some(&i) = inst_part.get(&s) {
-                    needed.insert(PartId::Instance(i));
-                }
-            }
-            _ => {}
-        }
-    }
-    loop {
-        let mut grew = false;
-        for (at, _, writer) in &reads {
-            let reader_needed = match at {
-                None => true,
-                Some(p) => needed.contains(p),
-            };
-            if reader_needed {
-                if let Some(w) = writer {
-                    grew |= needed.insert(*w);
-                }
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-
-    // The part DAG from readers to writers over needed parts. Kahn's
-    // algorithm yields the derivation and spawn order, or reports a cycle
-    // through an instance boundary.
-    let mut deps: HashMap<PartId, HashSet<PartId>> = HashMap::new();
-    for (at, _, writer) in &reads {
-        if let (Some(r), Some(w)) = (at, writer) {
-            if r != w && needed.contains(r) && needed.contains(w) {
-                deps.entry(*r).or_default().insert(*w);
-            }
-        }
-    }
-    let all_parts: Vec<PartId> = (0..n_comps)
-        .map(PartId::Region)
-        .chain((0..reachable_instances.len()).map(PartId::Instance))
-        .filter(|p| needed.contains(p))
-        .collect();
-    let mut topo: Vec<PartId> = Vec::with_capacity(all_parts.len());
-    let mut placed: HashSet<PartId> = HashSet::new();
-    while topo.len() < all_parts.len() {
-        let next = all_parts.iter().find(|p| {
-            !placed.contains(p)
-                && deps
-                    .get(p)
-                    .is_none_or(|ws| ws.iter().all(|w| placed.contains(w)))
-        });
-        match next {
-            Some(&p) => {
-                placed.insert(p);
-                topo.push(p);
-            }
-            None => return Err(DeriveError::BusCycle),
-        }
-    }
-
-    // Derive each part in topo order, flowing bus widths and outlet summand
-    // counts forward.
-    let mut port_width: HashMap<BusKey, usize> = HashMap::new();
-    let mut out_summands = OutSummands::new();
-    for (i, ws) in inlets.iter().enumerate() {
-        for (summand, &w) in ws.iter().enumerate() {
-            port_width.insert(BusKey::IfaceIn { inlet: i, summand }, w);
-        }
-    }
-    let mut parts: Vec<Part> = Vec::with_capacity(topo.len());
-    for &p in &topo {
-        match p {
-            PartId::Region(c) => {
-                let region = derive_region(
-                    graph,
-                    out_channels,
-                    c,
-                    &comp,
-                    &srcs,
-                    &feeds,
-                    demands.get(&c).map(Vec::as_slice).unwrap_or(&[]),
-                    &mut port_width,
-                    &out_summands,
-                )?;
-                parts.push(Part::Region(region));
-            }
-            PartId::Instance(i) => {
-                let inst = reachable_instances[i];
-                let part = derive_instance(
-                    graph,
-                    inst,
-                    out_channels,
-                    &srcs,
-                    &feeds,
-                    resolve,
-                    cache,
-                    deriving,
-                    &mut port_width,
-                    &mut out_summands,
-                )?;
-                parts.push(Part::Instance(part));
-            }
-        }
-    }
-
-    // The template's own outlet table, the key and width of the bus carrying
-    // each consumed outlet summand's signal.
-    let outlets = (0..outlets_consumed.len())
-        .map(|j| {
-            if !outlets_consumed.get(j).copied().unwrap_or(false) {
-                return Vec::new();
-            }
-            let Some(o) = outlet_ixs.get(&j) else {
-                return Vec::new();
-            };
-            let summands = srcs
-                .get(o)
-                .and_then(|inputs| inputs.first())
-                .cloned()
-                .unwrap_or_default();
-            summands
-                .into_iter()
-                .flat_map(|src| feeds(src, None, &out_summands))
-                .filter_map(|f| match f {
-                    Feed::Read { key, .. } => {
-                        let w = port_width.get(&key).copied().unwrap_or(1);
-                        Some((key, w))
-                    }
-                    // An outlet has no part of its own, so a `Wire` feed is
-                    // unreachable. Its source is always external to `None`.
-                    Feed::Wire(..) | Feed::Silence => None,
-                })
-                .collect()
-        })
-        .collect();
-
-    Ok(GraphTemplate { parts, outlets })
+    result
 }
 
-/// Derive one region's synthdef. It emits the nodes in dsp pull order, `In`
-/// units for the external reads and fade-gained `Out` units for the demanded
-/// writes. A multi-summand input sums after its wires and reads are
-/// materialized.
-#[allow(clippy::too_many_arguments)]
-fn derive_region<N>(
-    graph: &Graph<Flat<N>>,
+/// Root outlets and instance inlets have no region of their own. All their
+/// feeds come from external buses.
+fn interface_buses<N: ToNodeDsp>(
+    ctx: &TemplateCtx<'_, N>,
+    summands: &[Source],
+    widths: &HashMap<BusKey, usize>,
+) -> impl Iterator<Item = (BusKey, usize)> {
+    summands
+        .iter()
+        .flat_map(|&src| feeds(ctx, src, None))
+        .filter_map(|f| match f {
+            Feed::Read(key) => {
+                let width = widths.get(&key).copied().unwrap_or(1);
+                Some((key, width))
+            }
+            Feed::Wire(_) => None,
+        })
+}
+
+fn derive_region<N: ToNodeDsp>(
+    ctx: &TemplateCtx<'_, N>,
     out_channels: usize,
     c: usize,
-    comp: &HashMap<NodeIx, usize>,
-    srcs: &HashMap<NodeIx, Vec<Vec<(NodeIx, usize)>>>,
-    feeds: &impl Fn((NodeIx, usize), Option<PartId>, &OutSummands) -> Vec<Feed>,
-    writes: &[(BusKey, (NodeIx, usize))],
-    port_width: &mut HashMap<BusKey, usize>,
-    out_summands: &OutSummands,
-) -> Result<TemplateRegion, DeriveError>
-where
-    N: ToNodeDsp,
-{
-    let at = Some(PartId::Region(c));
-    // The region's sinks, writers first, as in `dsp_sinks`.
-    let (mut region_sinks, others): (Vec<NodeIx>, Vec<NodeIx>) = graph
-        .node_indices()
-        .filter(|n| comp.get(n) == Some(&c))
-        .filter(|&n| graph[n].to_node_dsp().is_some_and(is_sink))
-        .partition(|&n| graph[n].to_node_dsp().is_some_and(|d| d.is_writer()));
-    region_sinks.extend(others);
-    let seeds: Vec<NodeIx> = region_sinks
-        .iter()
-        .copied()
-        .chain(writes.iter().map(|&(_, (s, _))| s))
-        .collect();
-    let order = merged_pull_order(graph, &seeds, |n| comp.get(&n) == Some(&c));
-
-    let mut builder = DspBuilder::new(out_channels);
-    let mut outputs: HashMap<NodeIx, Vec<Signal>> = HashMap::new();
-    let mut shapes = PortShapes::new();
-    let mut bus_reads: Vec<TemplateBus> = Vec::new();
-    // One `In` per read key, shared by every consumer in the region.
-    let mut in_signals: HashMap<BusKey, Signal> = HashMap::new();
-
-    for n in order {
-        let node = match &graph[n] {
-            Flat::Node { node, .. } => node,
-            _ => continue,
-        };
-        let Some(dsp) = node.to_node_dsp() else {
-            continue;
-        };
-        let path = graph[n].path();
-        // Each input sums its summands' resolved signals.
-        let mut inputs: Vec<Option<Signal>> = Vec::with_capacity(srcs[&n].len());
-        for (input_ix, summands) in srcs[&n].iter().enumerate() {
-            if dsp.is_buffer_input(input_ix) {
-                let feed = buffer_feed(graph, n, input_ix);
-                inputs.push(feed.and_then(|src| {
-                    emit_local(graph, src, &mut builder, &mut outputs, &mut shapes)
-                }));
-                continue;
-            }
-            let mut sigs: Vec<Signal> = Vec::new();
-            for &src in summands {
-                for f in feeds(src, at, out_summands) {
-                    let sig = match f {
-                        // A dangling port materializes nothing.
-                        Feed::Wire(s, port) => {
-                            let Some(sig) = outputs.get(&s).and_then(|o| o.get(port)) else {
-                                continue;
-                            };
-                            sig.clone()
-                        }
-                        Feed::Read { key, param_at, .. } => in_signals
-                            .entry(key.clone())
-                            .or_insert_with(|| {
-                                let channels = port_width.get(&key).copied().unwrap_or(1);
-                                let (p_path, p_label) = &param_at;
-                                let bus_param = builder.push_control_param(p_path, p_label);
-                                let unit = builder.push_unit(UnitSpec::new(
-                                    "In",
-                                    Rate::Audio,
-                                    vec![InputRef::Param(bus_param)],
-                                    channels,
-                                ));
-                                bus_reads.push(TemplateBus {
-                                    key: key.clone(),
-                                    channels,
-                                    unit: unit as usize,
-                                    param: bus_param as usize,
-                                });
-                                (0..channels as u32)
-                                    .map(|output| InputRef::Unit { unit, output })
-                                    .collect()
-                            })
-                            .clone(),
-                        Feed::Silence => Signal::silent(1),
-                    };
-                    sigs.push(sig);
-                }
-            }
-            // `None` iff no summand materialized a signal, for example an
-            // unconnected inlet. Hybrid inputs then fall back to their param,
-            // exactly when the Steel side keeps it driven.
-            inputs.push((!sigs.is_empty()).then(|| sum_signals(&mut builder, &sigs)));
-        }
-        let outs = dsp.ugens(path, &inputs, &mut builder);
-        debug_assert_eq!(
-            outs.len(),
-            dsp.n_dsp_outputs(),
-            "a node must return one Signal per dsp output port",
-        );
-        record_port_shapes(&mut shapes, &builder, path, &outs);
-        outputs.insert(n, outs);
-    }
-
-    // Emit the demanded bus writes. Lift each channel to audio, apply one fade
-    // gain per source path and write to a bus-index param.
-    let mut fades: HashMap<Vec<usize>, InputRef> = HashMap::new();
-    let mut bus_writes = Vec::with_capacity(writes.len());
-    for (key, (src, port)) in writes {
-        let sig = outputs
-            .get(src)
-            .and_then(|o| o.get(*port))
-            .cloned()
-            .unwrap_or_else(|| Signal::silent(1));
-        let (fade_path, param_at) = match key {
-            BusKey::Bus(bus_path) => (bus_path.clone(), (bus_path.clone(), "bus".to_string())),
-            BusKey::Src { path, output } => (path.clone(), (path.clone(), format!("bus{output}"))),
-            // Only `Bus`/`Src` writes are ever demanded of a region.
-            BusKey::InstOut { .. } | BusKey::IfaceIn { .. } => continue,
-        };
-        let fade = *fades
-            .entry(fade_path.clone())
-            .or_insert_with(|| builder.push_fade_gain(&fade_path, FadeSink::Bus));
-        let (p_path, p_label) = &param_at;
-        let bus_param = builder.push_control_param(p_path, p_label);
-        let mut out_inputs = vec![InputRef::Param(bus_param)];
-        for ch in sig.channels() {
-            let ch = builder.ensure_audio(ch);
-            let mul = builder.push_unit(UnitSpec {
-                name: "BinaryOpUGen".to_string(),
-                rate: Rate::Audio,
-                inputs: vec![ch, fade],
-                num_outputs: 1,
-                special_index: 2,
-            });
-            out_inputs.push(InputRef::Unit {
-                unit: mul,
-                output: 0,
-            });
-        }
-        let unit = builder.push_unit(UnitSpec::new("Out", Rate::Audio, out_inputs, 0));
-        bus_writes.push(TemplateBus {
-            key: key.clone(),
-            channels: sig.width(),
-            unit: unit as usize,
-            param: bus_param as usize,
-        });
-        port_width.insert(key.clone(), sig.width());
-    }
-
-    // A stable region identity from its sink paths and bus keys.
-    let mut h = DefaultHasher::new();
-    for s in &region_sinks {
-        (0u8, graph[*s].path()).hash(&mut h);
-    }
-    for w in &bus_writes {
-        (1u8, &w.key).hash(&mut h);
-    }
-    for r in &bus_reads {
-        (2u8, &r.key).hash(&mut h);
-    }
-    let key = h.finish();
-
-    let Finished {
-        mut def,
-        params,
-        monitors,
-        gains,
-        buffers,
-    } = builder.finish(String::new());
-    let sig = structural_sig(&def);
-    def.name = content_def_name(sig);
-    Ok(TemplateRegion {
+    writes: &[(BusKey, Source)],
+    widths: &mut HashMap<BusKey, usize>,
+) -> TemplateRegion {
+    let emitted = ctx.regions.emit(
+        c,
+        out_channels,
+        writes,
+        widths,
+        |src| feeds(ctx, src, Some(c)),
+        |key| match key {
+            BusKey::Bus(path) => (path.clone(), "bus".to_string()),
+            BusKey::Src { path, output } => (path.clone(), format!("bus{output}")),
+            BusKey::InstOut {
+                path,
+                outlet,
+                summand,
+            } => (
+                path.clone(),
+                summand_label(&format!("out{outlet}-bus"), *summand),
+            ),
+            BusKey::IfaceIn { inlet, summand } => (
+                ctx.inlet_paths.get(inlet).cloned().unwrap_or_default(),
+                summand_label("bus", *summand),
+            ),
+        },
+    );
+    let key = emitted.key(Hash::hash);
+    let binding = |b: BusUnit<BusKey>| TemplateBus {
+        key: b.key,
+        channels: b.channels,
+        unit: b.unit,
+        param: b.param,
+    };
+    template_region(
         key,
-        sig,
-        def: Arc::new(def),
-        params,
-        monitors,
-        gains,
-        buffers,
-        bus_writes,
-        bus_reads,
-        shapes,
-    })
+        emitted.derived,
+        emitted.writes.into_iter().map(binding).collect(),
+        emitted.reads.into_iter().map(binding).collect(),
+    )
 }
 
 /// Derive one instance's part. Build its [`VariantKey`] from the widths its
 /// inlet feeds carry and the outlets its consumers demand. Recursively derive
 /// the child template, cached by variant, and record the inlet wiring.
-#[allow(clippy::too_many_arguments)]
 fn derive_instance<N>(
-    graph: &Graph<Flat<N>>,
+    ctx: &mut TemplateCtx<'_, N>,
     inst: NodeIx,
     out_channels: usize,
-    srcs: &HashMap<NodeIx, Vec<Vec<(NodeIx, usize)>>>,
-    feeds: &impl Fn((NodeIx, usize), Option<PartId>, &OutSummands) -> Vec<Feed>,
     resolve: &InstanceResolve<'_, N>,
     cache: &mut DefCache,
     deriving: &mut Vec<ContentAddr>,
     port_width: &mut HashMap<BusKey, usize>,
-    out_summands: &mut OutSummands,
 ) -> Result<InstancePart, DeriveError>
 where
     N: ToNodeDsp,
 {
+    let graph = ctx.regions.graph;
+    let srcs = &ctx.regions.srcs;
     let Flat::Instance {
         path,
         child_ca,
-        n_inlets,
         n_outlets,
+        ..
     } = &graph[inst]
     else {
         unreachable!("derive_instance called on a non-instance");
@@ -1317,24 +902,10 @@ where
     let path = path.clone();
     let child_ca = *child_ca;
 
-    // Inlet feeds, the key of the bus feeding each inlet summand and the width
-    // that bus carries. Its writer derived earlier in topo order.
-    let mut inlet_keys: Vec<Vec<BusKey>> = vec![Vec::new(); *n_inlets];
-    let mut inlet_widths: Vec<Vec<usize>> = vec![Vec::new(); *n_inlets];
-    for (i, summands) in srcs[&inst].iter().enumerate() {
-        // A marker's arity is its `n_inlets`, so `i` is always in range.
-        for &src in summands {
-            for f in feeds(src, None, out_summands) {
-                match f {
-                    Feed::Read { key, .. } => {
-                        inlet_widths[i].push(port_width.get(&key).copied().unwrap_or(1));
-                        inlet_keys[i].push(key);
-                    }
-                    Feed::Wire(..) | Feed::Silence => {}
-                }
-            }
-        }
-    }
+    let (inlet_keys, inlet_widths) = srcs[&inst]
+        .iter()
+        .map(|summands| interface_buses(ctx, summands, port_width).unzip::<_, _, Vec<_>, Vec<_>>())
+        .unzip();
 
     // An outlet is consumed when a reachable consumer sources from it.
     let mut outlets = vec![false; *n_outlets];
@@ -1383,7 +954,7 @@ where
     // Continue the width flow with each consumed outlet summand's width and
     // the outlet's summand count, from the child's outlet table.
     for (j, out) in child.outlets.iter().enumerate() {
-        out_summands.insert((path.clone(), j), out.len());
+        ctx.out_summands.insert((inst, j), out.len());
         for (summand, &(_, w)) in out.iter().enumerate() {
             port_width.insert(
                 BusKey::InstOut {

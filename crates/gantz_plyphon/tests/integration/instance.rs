@@ -9,7 +9,7 @@ use gantz_plyphon::flatten::{Flat, RefKind, flatten};
 use gantz_plyphon::instance::{
     BusKey, DefCache, GraphTemplate, Part, ResolvedPart, derive_template, instantiate,
 };
-use gantz_plyphon::{DeriveError, NodeDsp, Out, Pack, ToNodeDsp, UnitNode};
+use gantz_plyphon::{Bus, DeriveError, NodeDsp, Out, Pack, ToNodeDsp, UnitNode};
 
 /// A minimal erased node enum, standing in for the app's `Box<dyn Node>`.
 #[derive(Clone)]
@@ -17,6 +17,7 @@ enum N {
     Unit(UnitNode),
     Out(Out),
     Pack(Pack),
+    Bus(Bus),
     Inlet,
     Outlet,
     /// A ref standing in for an instanced graph. It carries the child CA and
@@ -30,6 +31,7 @@ impl ToNodeDsp for N {
             N::Unit(u) => Some(u),
             N::Out(o) => Some(o),
             N::Pack(p) => Some(p),
+            N::Bus(b) => Some(b),
             N::Inlet | N::Outlet | N::Ref(..) => None,
         }
     }
@@ -543,6 +545,36 @@ fn bus_params_are_unlagged_and_named_by_key() {
 }
 
 #[test]
+fn pure_bus_cycle_leaves_an_instance_inlet_unconnected() {
+    let map = HashMap::from([(ca(1), lag_child())]);
+    let mut g = Graph::default();
+    let a = g.add_node(N::Bus(Bus::default()));
+    let b = g.add_node(N::Bus(Bus::default()));
+    let inst = g.add_node(N::Ref(ca(1), 1, 1));
+    let out = g.add_node(N::Out(Out::default()));
+    for (src, dst) in [(a, b), (b, a), (a, inst), (inst, out)] {
+        g.add_edge(src, dst, Edge::new(0.into(), 0.into()));
+    }
+
+    let (template, _) = derive(&g, &map).unwrap();
+    let inst = instances(&template)[0];
+    assert!(inst.inlet_keys[0].is_empty());
+    assert!(inst.variant.inlets[0].is_empty());
+}
+
+#[test]
+fn instance_feeding_its_own_inlet_is_a_bus_cycle() {
+    let map = HashMap::from([(ca(1), lag_child())]);
+    let mut g = Graph::default();
+    let inst = g.add_node(N::Ref(ca(1), 1, 1));
+    let out = g.add_node(N::Out(Out::default()));
+    g.add_edge(inst, inst, Edge::new(0.into(), 0.into()));
+    g.add_edge(inst, out, Edge::new(0.into(), 0.into()));
+
+    assert!(matches!(derive(&g, &map), Err(DeriveError::BusCycle)));
+}
+
+#[test]
 fn instance_ref_cycle_errors() {
     // A instances B and B instances A. No finite template exists.
     let mut a = Graph::<N>::default();
@@ -790,6 +822,89 @@ fn instance_outlet_and_plain_node_sum_at_a_parent_input() {
         ],
     );
     assert_eq!(n_adds(&reader.def), 1, "the two reads sum at the input");
+}
+
+#[test]
+fn independent_consumers_demand_writes_in_consumer_order() {
+    let mut g = Graph::default();
+    g.add_node(N::Inlet);
+    let first = g.add_node(N::Out(Out::default()));
+    let second = g.add_node(N::Out(Out::default()));
+    let sine = g.add_node(sinosc());
+    // Create and connect the second bus first. Only consumer node order
+    // should affect the writer def and its region key.
+    let b = g.add_node(N::Bus(Bus::default()));
+    let a = g.add_node(N::Bus(Bus::default()));
+    for (bus, reader) in [(b, second), (a, first)] {
+        g.add_edge(sine, bus, Edge::new(0.into(), 0.into()));
+        g.add_edge(bus, reader, Edge::new(0.into(), 0.into()));
+    }
+    let expected = [BusKey::Bus(vec![a.index()]), BusKey::Bus(vec![b.index()])];
+    for _ in 0..8 {
+        let (template, _) = derive(&g, &HashMap::new()).unwrap();
+        let rs = regions(&template);
+        let [writer, left, right] = rs.as_slice() else {
+            panic!("expected one writer and two readers")
+        };
+        let keys: Vec<_> = writer.bus_writes.iter().map(|w| w.key.clone()).collect();
+        assert_eq!(keys, expected);
+        assert_eq!(left.bus_reads[0].key, expected[0]);
+        assert_eq!(right.bus_reads[0].key, expected[1]);
+    }
+}
+
+#[test]
+fn bus_chains_around_an_instance_preserve_each_exported_summand() {
+    // Export the input both unchanged and through a lag. A boundary on an
+    // interface wire must pass through the existing bus without a relay.
+    let mut child = Graph::default();
+    let inlet = child.add_node(N::Inlet);
+    let inner = child.add_node(N::Bus(Bus::default()));
+    let filter = child.add_node(lag());
+    let outlet = child.add_node(N::Outlet);
+    for (src, dst) in [
+        (inlet, inner),
+        (inner, filter),
+        (inner, outlet),
+        (filter, outlet),
+    ] {
+        child.add_edge(src, dst, Edge::new(0.into(), 0.into()));
+    }
+    let map = HashMap::from([(ca(1), child)]);
+    let mut g = Graph::default();
+    let sine = g.add_node(sinosc());
+    let first = g.add_node(N::Bus(Bus::default()));
+    let alias = g.add_node(N::Bus(Bus::default()));
+    let inst = g.add_node(N::Ref(ca(1), 1, 1));
+    let last = g.add_node(N::Bus(Bus::default()));
+    let out = g.add_node(N::Out(Out::default()));
+    for (src, dst) in [
+        (sine, first),
+        (first, alias),
+        (alias, inst),
+        (inst, last),
+        (last, out),
+    ] {
+        g.add_edge(src, dst, Edge::new(0.into(), 0.into()));
+    }
+
+    let (template, cache) = derive(&g, &map).unwrap();
+    let parts = instantiate(&template, &cache);
+    let [writer, lag, reader] = parts.as_slice() else {
+        panic!("expected no relay synths")
+    };
+    let dry = BusKey::Bus(vec![first.index()]);
+    let wet = BusKey::Src {
+        path: vec![inst.index(), filter.index()],
+        output: 0,
+    };
+    assert_eq!(writer.bus_writes[0].key, dry);
+    assert_eq!(lag.bus_reads[0].key, dry);
+    assert_eq!(lag.bus_writes[0].key, wet);
+    assert_eq!(reader.bus_reads.len(), 2);
+    assert_eq!(reader.bus_reads[0].key, dry);
+    assert_eq!(reader.bus_reads[1].key, wet);
+    assert_eq!(n_adds(&reader.def), 1);
 }
 
 #[test]

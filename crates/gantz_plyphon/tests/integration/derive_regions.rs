@@ -291,6 +291,127 @@ fn two_buses_between_the_same_regions() {
 }
 
 #[test]
+fn region_order_and_bus_identity_survive_a_marker_cut() {
+    use gantz_plyphon::{BusKey, DefCache, Flat, Part, derive_template, structural_sig};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut g = Graph::default();
+    let node = |ix, node| Flat::Node {
+        path: vec![8, ix],
+        node,
+    };
+    let out = g.add_node(node(0, N::Out(Out::default())));
+    let sine = g.add_node(node(1, sinosc()));
+    g.add_node(node(2, N::ScopeOut(ScopeOut::default())));
+    let a = g.add_node(node(9, N::Bus(Bus::default())));
+    let b = g.add_node(node(3, N::Bus(Bus::default())));
+    for bus in [a, b] {
+        g.add_edge(sine, bus, Edge::new(0.into(), 0.into()));
+        g.add_edge(bus, out, Edge::new(0.into(), 0.into()));
+    }
+    g.add_edge(b, out, Edge::new(0.into(), 0.into()));
+
+    // The newly ready reader precedes the independent monitor. Writes follow
+    // boundary indices and reads follow source paths, including repeats.
+    let plain = derive_synthdefs(&g, 1, "head").unwrap();
+    let [writer, reader, monitor] = plain.as_slice() else {
+        panic!("expected three regions")
+    };
+    assert_eq!(monitor.derived.monitors[0].node_path, [8, 2]);
+    assert_eq!(writer.bus_writes[0].node_path, [8, 9]);
+    assert_eq!(writer.bus_writes[1].node_path, [8, 3]);
+    assert_eq!(reader.bus_reads.len(), 2);
+    assert_eq!(reader.bus_reads[0].node_path, [8, 3]);
+    assert_eq!(reader.bus_reads[1].node_path, [8, 9]);
+    let sum = reader
+        .derived
+        .def
+        .units
+        .iter()
+        .find(|u| u.name == "Sum3")
+        .unwrap();
+    assert!(matches!(
+        sum.inputs.as_slice(),
+        [
+            InputRef::Unit { unit: 0, .. },
+            InputRef::Unit { unit: 0, .. },
+            InputRef::Unit { unit: 1, .. }
+        ]
+    ));
+
+    // A root marker selects template lowering. A single consumer demands
+    // both writes in read order. Its def stays identical but its bus keys
+    // include the BusKey discriminant.
+    g.add_node(Flat::Inlet {
+        index: 0,
+        path: vec![7],
+    });
+    let template = derive_template(&g, 1, &|_| None, &mut DefCache::new()).unwrap();
+    let [Part::Region(tw), Part::Region(tr), Part::Region(tm)] = template.parts.as_slice() else {
+        panic!("expected three template regions")
+    };
+    assert_eq!(tm.key, monitor.key);
+    assert_eq!(tw.bus_writes[0].key, BusKey::Bus(vec![8, 3]));
+    assert_eq!(tw.bus_writes[1].key, BusKey::Bus(vec![8, 9]));
+    assert_eq!(tr.sig, structural_sig(&reader.derived.def));
+    let mut plain_key = DefaultHasher::new();
+    let mut template_key = DefaultHasher::new();
+    (0u8, vec![8usize, 0]).hash(&mut plain_key);
+    (0u8, vec![8usize, 0]).hash(&mut template_key);
+    for ix in [3, 9] {
+        (2u8, vec![8, ix]).hash(&mut plain_key);
+        (2u8, BusKey::Bus(vec![8, ix])).hash(&mut template_key);
+    }
+    assert_eq!(reader.key, plain_key.finish());
+    assert_eq!(tr.key, template_key.finish());
+}
+
+#[test]
+fn nested_mixes_write_at_the_first_alias_and_read_in_source_order() {
+    let mut g = Graph::default();
+    let first = g.add_node(sinosc());
+    let middle = g.add_node(lag());
+    let last = g.add_node(lag());
+    let alias = g.add_node(N::Bus(Bus::default()));
+    let explicit = g.add_node(N::Bus(Bus::default()));
+    let inner = g.add_node(N::Bus(Bus::default()));
+    let outer = g.add_node(N::Bus(Bus::default()));
+    let out = g.add_node(N::Out(Out::default()));
+    for (src, dst) in [
+        (first, middle),
+        (middle, last),
+        (last, explicit),
+        (explicit, inner),
+        (middle, inner),
+        (inner, alias),
+        (alias, outer),
+        (first, outer),
+        (outer, out),
+        (explicit, out),
+    ] {
+        g.add_edge(src, dst, Edge::new(0.into(), 0.into()));
+    }
+
+    // Only the outer mix has a reader. The earlier alias still fixes the
+    // positions of both inner writes before the explicit bus from `last`.
+    let regions = derive_synthdefs(&g, 1, "head").unwrap();
+    let [writer, reader] = regions.as_slice() else {
+        panic!("expected one writer and one reader")
+    };
+    let paths = |buses: &[gantz_plyphon::BusBinding]| {
+        buses.iter().map(|b| b.node_path[0]).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        paths(&writer.bus_writes),
+        [middle, last, explicit, first].map(|n| n.index())
+    );
+    assert_eq!(
+        paths(&reader.bus_reads),
+        [explicit, first, middle, last].map(|n| n.index())
+    );
+}
+
+#[test]
 fn fm_across_a_bus_boundary() {
     // `~sinosc -> ~bus -> ~sinosc.freq -> ~out`. The modulator crosses the
     // boundary, so the reader region's carrier reads its freq from the bus `In`
@@ -334,6 +455,22 @@ fn fm_across_a_bus_boundary() {
         !rdef.params.iter().any(|p| p.name.ends_with("/freq")),
         "the wired carrier bakes no freq param",
     );
+}
+
+#[test]
+fn pure_bus_cycle_has_no_endpoints() {
+    let mut g = Graph::default();
+    let a = g.add_node(N::Bus(Bus::default()));
+    let b = g.add_node(N::Bus(Bus::default()));
+    let out = g.add_node(N::Out(Out::default()));
+    for (src, dst) in [(a, b), (b, a), (b, out)] {
+        g.add_edge(src, dst, Edge::new(0.into(), 0.into()));
+    }
+
+    let regions = derive_synthdefs(&g, 1, "head").unwrap();
+    assert_eq!(regions.len(), 1);
+    assert!(regions[0].bus_writes.is_empty());
+    assert!(regions[0].bus_reads.is_empty());
 }
 
 #[test]

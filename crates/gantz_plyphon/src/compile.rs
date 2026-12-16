@@ -13,10 +13,17 @@ use gantz_core::compile::pull_eval_order;
 use gantz_core::node::Conns;
 use gantz_core::node::graph::{Graph, NodeIx};
 
+use self::region::{
+    BusUnit, Endpoint, Feed, Regions, Source, Sources, part_order, resolved_sources,
+};
 use crate::dsp::{
-    BufferBinding, DspBuilder, FadeSink, Finished, GainRef, NodeDsp, ParamBinding, PortShapes,
+    BufferBinding, DspBuilder, Finished, GainRef, NodeDsp, ParamBinding, PortShapes,
     ScopeOutBinding, Signal, ToNodeDsp, record_port_shapes, sum_signals,
 };
+
+pub(crate) mod region;
+
+type Outputs = HashMap<NodeIx, Vec<Signal>>;
 
 /// An error deriving a synthdef from a graph.
 #[derive(Debug, thiserror::Error)]
@@ -67,16 +74,6 @@ pub struct BusBinding {
     /// endpoint gets its own single-writer bus, keyed by the endpoint source's
     /// path and output port. Readers emit one `In` per endpoint and sum them.
     pub output: Option<usize>,
-}
-
-/// A cross-region bus identity within [`derive_synthdefs`]. A classic
-/// single-writer `~bus` chain is keyed by the effective bus node. An implicit
-/// per-endpoint bus is keyed by the endpoint source node and output port
-/// where the chain fans out. See [`BusBinding::output`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum RegionBus {
-    Bus(NodeIx),
-    Src(NodeIx, usize),
 }
 
 /// One region of a boundary-cut graph. It holds the derived synthdef with its
@@ -174,17 +171,35 @@ where
     if sinks.is_empty() {
         return Err(DeriveError::NoSink);
     }
-    let reachable = dsp_reachable(graph, &sinks);
-    let sources = resolved_sources(graph, &reachable);
-
-    // Merge each sink's dsp-only pull-eval order into one topological order,
-    // keeping only dsp-reachable nodes and the first occurrence of each.
-    let order = merged_pull_order(graph, &sinks, |n| reachable.contains(&n));
+    let sources = dsp_sources(graph, &sinks);
+    let order = merged_pull_order(graph, &sinks, |n| sources.contains_key(&n));
 
     let mut builder = DspBuilder::new(out_channels);
-    // Each processed node's per-port output signals, for its consumers to
-    // reference. A whole channel group flows across an edge.
-    let mut outputs: HashMap<NodeIx, Vec<Signal>> = HashMap::new();
+    let (_, shapes) = emit_nodes(
+        graph,
+        order,
+        &sources,
+        &mut builder,
+        |_, outputs, summands| {
+            summands
+                .iter()
+                .filter_map(|&(s, port)| outputs.get(&s)?.get(port).cloned())
+                .collect()
+        },
+    );
+    Ok(finish(builder, shapes, name))
+}
+
+/// Emit DSP nodes once in pull order. The fused compiler uses direct wires.
+/// Region compilers can also materialize bus reads before summing an input.
+fn emit_nodes<N: ToNodeDsp>(
+    graph: &Graph<N>,
+    order: Vec<NodeIx>,
+    sources: &Sources,
+    builder: &mut DspBuilder,
+    mut signals: impl FnMut(&mut DspBuilder, &Outputs, &[Source]) -> Vec<Signal>,
+) -> (Outputs, PortShapes) {
+    let mut outputs = Outputs::new();
     let mut shapes = PortShapes::new();
 
     for n in order {
@@ -195,32 +210,32 @@ where
         for (input_ix, summands) in sources[&n].iter().enumerate() {
             if dsp.is_buffer_input(input_ix) {
                 let feed = buffer_feed(graph, n, input_ix);
-                inputs.push(feed.and_then(|src| {
-                    emit_local(graph, src, &mut builder, &mut outputs, &mut shapes)
-                }));
+                inputs.push(
+                    feed.and_then(|src| emit_local(graph, src, builder, &mut outputs, &mut shapes)),
+                );
                 continue;
             }
-            let sigs: Vec<Signal> = summands
-                .iter()
-                .filter_map(|&(s, port)| outputs.get(&s).and_then(|o| o.get(port)).cloned())
-                .collect();
+            let sigs = signals(builder, &outputs, summands);
             // `None` iff no summand materialized a signal, for example an
             // unconnected input or a dangling `~unpack` port. Hybrid inputs
             // then fall back to their param, exactly when the Steel side
             // keeps it driven.
-            inputs.push((!sigs.is_empty()).then(|| sum_signals(&mut builder, &sigs)));
+            inputs.push((!sigs.is_empty()).then(|| sum_signals(builder, &sigs)));
         }
         let path = graph[n].node_path(n.index());
-        let outs = dsp.ugens(&path, &inputs, &mut builder);
+        let outs = dsp.ugens(&path, &inputs, builder);
         debug_assert_eq!(
             outs.len(),
             dsp.n_dsp_outputs(),
             "a node must return one Signal per dsp output port",
         );
-        record_port_shapes(&mut shapes, &builder, &path, &outs);
+        record_port_shapes(&mut shapes, builder, &path, &outs);
         outputs.insert(n, outs);
     }
+    (outputs, shapes)
+}
 
+fn finish(builder: DspBuilder, shapes: PortShapes, name: impl Into<String>) -> Derived {
     let Finished {
         def,
         params,
@@ -228,18 +243,18 @@ where
         gains,
         buffers,
     } = builder.finish(name);
-    Ok(Derived {
+    Derived {
         def,
         params,
         monitors,
         gains,
         buffers,
         shapes,
-    })
+    }
 }
 
 /// Whether `d` is a sink. Outputs, monitors and buffer writers are sinks.
-pub(crate) fn is_sink(d: &dyn NodeDsp) -> bool {
+fn is_sink(d: &dyn NodeDsp) -> bool {
     d.is_output() || d.is_monitor() || d.is_writer()
 }
 
@@ -262,19 +277,10 @@ pub(crate) fn is_buffer_input<N: ToNodeDsp>(graph: &Graph<N>, n: NodeIx, input: 
         .is_some_and(|d| d.is_buffer_input(input))
 }
 
-/// Whether `n` is a local buffer source. See [`NodeDsp::is_buffer_source`].
-pub(crate) fn is_buffer_source<N: ToNodeDsp>(graph: &Graph<N>, n: NodeIx) -> bool {
-    graph[n].to_node_dsp().is_some_and(|d| d.is_buffer_source())
-}
-
 /// The buffer source port that feeds buffer input `input` of `n`, directly
 /// or through `~bus` nodes. `None` unless each step has exactly one edge and
 /// the chain ends at a buffer source.
-pub(crate) fn buffer_feed<N: ToNodeDsp>(
-    graph: &Graph<N>,
-    n: NodeIx,
-    input: usize,
-) -> Option<(NodeIx, usize)> {
+fn buffer_feed<N: ToNodeDsp>(graph: &Graph<N>, n: NodeIx, input: usize) -> Option<(NodeIx, usize)> {
     let mut target = (n, input);
     let mut visited = HashSet::new();
     loop {
@@ -299,11 +305,11 @@ pub(crate) fn buffer_feed<N: ToNodeDsp>(
 
 /// The signal at output `port` of buffer source `s` in the current def. The
 /// first use emits the source and caches its outputs in `outputs`.
-pub(crate) fn emit_local<N: ToNodeDsp>(
+fn emit_local<N: ToNodeDsp>(
     graph: &Graph<N>,
     (s, port): (NodeIx, usize),
     builder: &mut DspBuilder,
-    outputs: &mut HashMap<NodeIx, Vec<Signal>>,
+    outputs: &mut Outputs,
     shapes: &mut PortShapes,
 ) -> Option<Signal> {
     if !outputs.contains_key(&s) {
@@ -316,74 +322,26 @@ pub(crate) fn emit_local<N: ToNodeDsp>(
     outputs.get(&s).and_then(|o| o.get(port)).cloned()
 }
 
-/// The dsp-reachable set, the dsp nodes that feed a sink transitively through
-/// dsp inputs only. `pull_eval_order` masks only the seed's inputs and
-/// traverses interior nodes over every incoming edge. Derivation intersects
-/// its merged orders with this set to keep control-input feeds out of the
-/// defs.
-///
-/// Buffer inputs and buffer sources are left out. Each def emits its buffer
-/// sources itself with [`emit_local`].
-fn dsp_reachable<N: ToNodeDsp>(graph: &Graph<N>, sinks: &[NodeIx]) -> HashSet<NodeIx> {
-    let mut reachable: HashSet<NodeIx> = sinks.iter().copied().collect();
-    let mut stack: Vec<NodeIx> = sinks.to_vec();
-    while let Some(n) = stack.pop() {
-        let n_dsp_in = graph[n].to_node_dsp().map_or(0, |d| d.n_dsp_inputs());
-        for e in graph.edges_directed(n, Direction::Incoming) {
-            let input_ix = e.weight().input.0 as usize;
-            let s = e.source();
-            if input_ix < n_dsp_in
-                && !is_buffer_input(graph, n, input_ix)
-                && graph[s].to_node_dsp().is_some()
-                && !is_buffer_source(graph, s)
-                && reachable.insert(s)
-            {
-                stack.push(s);
-            }
-        }
-    }
-    reachable
-}
-
-/// The summand `(source node, output port)`s per dsp input of every reachable
-/// node. Only reachable dsp sources contribute. Every edge into an input is a
-/// summand and an empty list is an unconnected input. Summands sort by source
-/// node path and output port with duplicates kept, so the derived def is
-/// independent of edge insertion order. A buffer input always has an empty
-/// list, see [`buffer_feed`].
-#[allow(clippy::type_complexity)]
-fn resolved_sources<N: ToNodeDsp>(
-    graph: &Graph<N>,
-    reachable: &HashSet<NodeIx>,
-) -> HashMap<NodeIx, Vec<Vec<(NodeIx, usize)>>> {
-    reachable
-        .iter()
-        .map(|&n| {
-            let n_dsp_in = graph[n].to_node_dsp().map_or(0, |d| d.n_dsp_inputs());
-            let mut inputs: Vec<Vec<(NodeIx, usize)>> = vec![Vec::new(); n_dsp_in];
-            for e in graph.edges_directed(n, Direction::Incoming) {
-                let input_ix = e.weight().input.0 as usize;
-                let s = e.source();
-                if input_ix < n_dsp_in
-                    && !is_buffer_input(graph, n, input_ix)
-                    && reachable.contains(&s)
-                    && graph[s].to_node_dsp().is_some()
-                {
-                    inputs[input_ix].push((s, e.weight().output.0 as usize));
-                }
-            }
-            for summands in &mut inputs {
-                summands.sort_by_cached_key(|&(s, port)| (graph[s].node_path(s.index()), port));
-            }
-            (n, inputs)
-        })
-        .collect()
+/// `pull_eval_order` masks only the seed inputs. Intersect its order with
+/// this map to exclude feeds to control inputs at interior nodes too.
+fn dsp_sources<N: ToNodeDsp>(graph: &Graph<N>, sinks: &[NodeIx]) -> Sources {
+    resolved_sources(
+        graph,
+        sinks,
+        |n| graph[n].to_node_dsp().map_or(0, |d| d.n_dsp_inputs()),
+        |n, i| is_buffer_input(graph, n, i),
+        |n| {
+            graph[n]
+                .to_node_dsp()
+                .is_some_and(|d| !d.is_buffer_source())
+        },
+    )
 }
 
 /// Merge each sink's dsp-only pull-eval order into one topological order over
 /// the nodes selected by `keep`. First occurrence wins. A filtered subsequence
 /// of a topological order remains topological for the kept subgraph.
-pub(crate) fn merged_pull_order<N: ToNodeDsp>(
+fn merged_pull_order<N: ToNodeDsp>(
     graph: &Graph<N>,
     seeds: &[NodeIx],
     keep: impl Fn(NodeIx) -> bool,
@@ -440,400 +398,98 @@ where
     if sinks.is_empty() {
         return Err(DeriveError::NoSink);
     }
-    let reachable = dsp_reachable(graph, &sinks);
-    let sources = resolved_sources(graph, &reachable);
-    let is_boundary =
-        |n: NodeIx| -> bool { graph[n].to_node_dsp().is_some_and(|d| d.is_boundary()) };
-
-    // Regions are connected components of the reachable non-boundary nodes
-    // over their dsp edges. Edges into or out of a boundary never join.
-    let mut comp: HashMap<NodeIx, usize> = HashMap::new();
-    let mut n_comps = 0;
-    for start in graph.node_indices() {
-        if !reachable.contains(&start) || is_boundary(start) || comp.contains_key(&start) {
-            continue;
-        }
-        let id = n_comps;
-        n_comps += 1;
-        comp.insert(start, id);
-        let mut stack = vec![start];
-        while let Some(n) = stack.pop() {
-            // Upstream, this node's summand sources.
-            for &(s, _) in sources[&n].iter().flatten() {
-                if !is_boundary(s) && comp.insert(s, id).is_none() {
-                    stack.push(s);
-                }
-            }
-            // Downstream, reachable non-boundary consumers with this node
-            // among that input's summands.
-            for e in graph.edges_directed(n, Direction::Outgoing) {
-                let t = e.target();
-                if !reachable.contains(&t) || is_boundary(t) || comp.contains_key(&t) {
-                    continue;
-                }
-                let input_ix = e.weight().input.0 as usize;
-                let among = sources[&t]
-                    .get(input_ix)
-                    .is_some_and(|ss| ss.iter().any(|&(s, _)| s == n));
-                if among {
-                    comp.insert(t, id);
-                    stack.push(t);
+    let sources = dsp_sources(graph, &sinks);
+    let boundary = |n: NodeIx| graph[n].to_node_dsp().is_some_and(|d| d.is_boundary());
+    let regions = Regions::new(
+        graph,
+        sources,
+        sinks.clone(),
+        |n| (!boundary(n)).then_some(0),
+        boundary,
+    );
+    let comp = &regions.comp;
+    let mut deps: HashMap<usize, HashSet<usize>> = HashMap::new();
+    // Sources were pulled from the sinks. Every reader is needed and a
+    // shared endpoint only needs one write regardless of its reader count.
+    let mut cross_reads = HashSet::new();
+    for (&n, &reader) in comp {
+        for &src in regions.srcs[&n].iter().flatten() {
+            for endpoint in regions.endpoints(src) {
+                let writer = comp[&endpoint.src.0];
+                if writer != reader {
+                    deps.entry(reader).or_default().insert(writer);
+                    cross_reads.insert(endpoint);
                 }
             }
         }
     }
+    let order = part_order(sinks.iter().map(|s| comp[s]).collect(), &deps)?;
 
-    // Boundary lowering. A pure single-summand chain of boundaries keeps the
-    // classic single-writer bus identity. Consecutive buses alias, keyed by
-    // the effective, top-most bus node. A boundary whose chain fans out keeps
-    // only its cut role. Each transitive non-boundary endpoint gets its own
-    // implicit single-writer bus and readers sum after their `In`s. Width
-    // reconciliation needs locally materialized signals, since a writer
-    // cannot know the sum's final width at its own derive time. A pure
-    // boundary cycle degrades to an unsourced, silent bus.
-    let boundaries: Vec<NodeIx> = graph
-        .node_indices()
-        .filter(|&n| reachable.contains(&n) && is_boundary(n))
-        .collect();
-    let effective = |b: NodeIx| -> NodeIx {
-        let mut cur = b;
-        let mut visited = HashSet::new();
-        while let Some(&[(s, _)]) = sources[&cur].first().map(|v| v.as_slice()) {
-            if !is_boundary(s) || !visited.insert(cur) {
-                break;
-            }
-            cur = s;
+    // The first boundary naming a bus fixes its write position, even when
+    // another boundary aliases it or demands the same endpoint.
+    let mut writes: HashMap<usize, Vec<_>> = HashMap::new();
+    for endpoint in regions.write_candidates() {
+        if cross_reads.remove(&endpoint) {
+            writes
+                .entry(comp[&endpoint.src.0])
+                .or_default()
+                .push((endpoint, endpoint.src));
         }
-        cur
+    }
+
+    let path = |e: &Endpoint| {
+        let n = e.bus.unwrap_or(e.src.0);
+        graph[n].node_path(n.index())
     };
-    // The classic case. The effective bus's lone summand is a non-boundary
-    // source and every hop of the chain had exactly one. `None` means the
-    // chain fans out somewhere, is unsourced, or is a pure bus cycle.
-    let classic_source = |b: NodeIx| -> Option<(NodeIx, usize)> {
-        match sources[&effective(b)].first().map(|v| v.as_slice()) {
-            Some(&[(s, port)]) if !is_boundary(s) => Some((s, port)),
-            _ => None,
-        }
+    let binding = |b: BusUnit<Endpoint>| BusBinding {
+        node_path: path(&b.key),
+        channels: b.channels,
+        unit: b.unit,
+        param: b.param,
+        output: b.key.bus.is_none().then_some(b.key.src.1),
     };
-    // Every transitive non-boundary endpoint feeding `b`, in canonical order.
-    // Duplicates are kept since each is a summand. Empty means unsourced.
-    let bus_endpoints = |b: NodeIx| -> Vec<(NodeIx, usize)> {
-        let mut endpoints = Vec::new();
-        let mut visited = HashSet::new();
-        let mut stack = vec![b];
-        while let Some(cur) = stack.pop() {
-            if !visited.insert(cur) {
-                continue;
-            }
-            for &(s, port) in sources[&cur].iter().flatten() {
-                match is_boundary(s) {
-                    true => stack.push(s),
-                    false => endpoints.push((s, port)),
-                }
-            }
-        }
-        endpoints.sort_by_cached_key(|&(s, port)| (graph[s].node_path(s.index()), port));
-        endpoints
-    };
-    // The buses a boundary lowers to, each with its writing source.
-    let region_buses = |b: NodeIx| -> Vec<(RegionBus, (NodeIx, usize))> {
-        match classic_source(b) {
-            Some(src) => vec![(RegionBus::Bus(effective(b)), src)],
-            None => bus_endpoints(b)
-                .into_iter()
-                .map(|(s, port)| (RegionBus::Src(s, port), (s, port)))
-                .collect(),
-        }
-    };
-
-    // Cross-region reads as (reader component, bus) pairs, from every boundary
-    // summand whose bus originates in another component, plus each bus's
-    // writing source.
-    let mut cross_reads: HashSet<(usize, RegionBus)> = HashSet::new();
-    let mut bus_writer: HashMap<RegionBus, (NodeIx, usize)> = HashMap::new();
-    for (&n, srcs) in &sources {
-        if is_boundary(n) {
-            continue;
-        }
-        for &(s, _) in srcs.iter().flatten() {
-            if !is_boundary(s) {
-                continue;
-            }
-            for (bus, (src, port)) in region_buses(s) {
-                bus_writer.insert(bus, (src, port));
-                if comp[&src] != comp[&n] {
-                    cross_reads.insert((comp[&n], bus));
-                }
-            }
-        }
-    }
-
-    // Needed components are those holding sinks, plus transitively the writers
-    // of every bus a needed component reads.
-    let mut needed: HashSet<usize> = sinks.iter().map(|s| comp[s]).collect();
-    loop {
-        let mut grew = false;
-        for &(reader, bus) in &cross_reads {
-            if needed.contains(&reader) {
-                let (src, _) = bus_writer[&bus];
-                grew |= needed.insert(comp[&src]);
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-
-    // The region DAG from writers to readers over needed components. Kahn's
-    // algorithm yields the derivation and node-tree order, or reports a bus
-    // cycle.
-    let mut deps: HashMap<usize, HashSet<usize>> = HashMap::new(); // readers to writers
-    for &(reader, bus) in &cross_reads {
-        if !needed.contains(&reader) {
-            continue;
-        }
-        let (src, _) = bus_writer[&bus];
-        let writer = comp[&src];
-        if writer != reader {
-            deps.entry(reader).or_default().insert(writer);
-        }
-    }
-    let mut topo: Vec<usize> = Vec::with_capacity(needed.len());
-    let mut placed: HashSet<usize> = HashSet::new();
-    // Component ids were assigned in node-index order, so iterating them in
-    // order keeps the result deterministic.
-    while topo.len() < needed.len() {
-        let next = (0..n_comps).find(|c| {
-            needed.contains(c)
-                && !placed.contains(c)
-                && deps
-                    .get(c)
-                    .is_none_or(|ws| ws.iter().all(|w| placed.contains(w)))
-        });
-        match next {
-            Some(c) => {
-                placed.insert(c);
-                topo.push(c);
-            }
-            None => return Err(DeriveError::BusCycle),
-        }
-    }
-
-    // Derive each region in topo order. Widths flow forward via `bus_width`.
-    let mut regions = Vec::with_capacity(topo.len());
-    let mut bus_width: HashMap<RegionBus, usize> = HashMap::new();
-    for c in topo {
-        // The region's roots are its sinks plus the sources of the buses it
-        // writes, that is buses sourced here and read from another needed
-        // component. Boundary node-index order keeps the write order
-        // deterministic.
-        let mut writes: Vec<(RegionBus, (NodeIx, usize))> = Vec::new();
-        for &b in &boundaries {
-            for (bus, src) in region_buses(b) {
-                if comp[&src.0] == c
-                    && cross_reads
-                        .iter()
-                        .any(|&(r, rb)| rb == bus && needed.contains(&r))
-                    && !writes.iter().any(|&(wb, _)| wb == bus)
-                {
-                    writes.push((bus, src));
-                }
-            }
-        }
-        let region_sinks: Vec<NodeIx> = sinks.iter().copied().filter(|s| comp[s] == c).collect();
-
-        let seeds: Vec<NodeIx> = region_sinks
-            .iter()
-            .copied()
-            .chain(writes.iter().map(|&(_, (s, _))| s))
-            .collect();
-        let order = merged_pull_order(graph, &seeds, |n| comp.get(&n) == Some(&c));
-
-        let mut builder = DspBuilder::new(out_channels);
-        let mut outputs: HashMap<NodeIx, Vec<Signal>> = HashMap::new();
-        let mut shapes = PortShapes::new();
-        let mut bus_reads: Vec<BusBinding> = Vec::new();
-        // One `In` per bus read, shared by every consumer in the region.
-        let mut in_signals: HashMap<RegionBus, Signal> = HashMap::new();
-
-        for n in order {
-            let Some(dsp) = graph[n].to_node_dsp() else {
-                continue;
-            };
-            // Each input sums its summands. A plain summand wires directly. A
-            // boundary summand lowers to its buses, in-region wires or `In`s.
-            let mut inputs: Vec<Option<Signal>> = Vec::with_capacity(sources[&n].len());
-            for (input_ix, summands) in sources[&n].iter().enumerate() {
-                if dsp.is_buffer_input(input_ix) {
-                    let feed = buffer_feed(graph, n, input_ix);
-                    inputs.push(feed.and_then(|src| {
-                        emit_local(graph, src, &mut builder, &mut outputs, &mut shapes)
-                    }));
-                    continue;
-                }
-                let mut sigs: Vec<Signal> = Vec::new();
-                for &(s, port) in summands {
-                    let lowered: Vec<(Option<RegionBus>, (NodeIx, usize))> = match is_boundary(s) {
-                        true => region_buses(s)
-                            .into_iter()
-                            .map(|(bus, src)| (Some(bus), src))
-                            .collect(),
-                        false => vec![(None, (s, port))],
-                    };
-                    for (bus, (src, sport)) in lowered {
-                        match bus {
-                            Some(bus) if comp[&src] != c => {
-                                let sig = in_signals
-                                    .entry(bus)
-                                    .or_insert_with(|| {
-                                        let channels = bus_width.get(&bus).copied().unwrap_or(1);
-                                        let (path, label, output) = bus_param_at(graph, bus);
-                                        let bus_param = builder.push_control_param(&path, &label);
-                                        let unit = builder.push_unit(UnitSpec::new(
-                                            "In",
-                                            Rate::Audio,
-                                            vec![InputRef::Param(bus_param)],
-                                            channels,
-                                        ));
-                                        bus_reads.push(BusBinding {
-                                            node_path: path,
-                                            channels,
-                                            unit: unit as usize,
-                                            param: bus_param as usize,
-                                            output,
-                                        });
-                                        (0..channels as u32)
-                                            .map(|output| InputRef::Unit { unit, output })
-                                            .collect()
-                                    })
-                                    .clone();
-                                sigs.push(sig);
-                            }
-                            // A dangling port materializes nothing.
-                            _ => sigs.extend(outputs.get(&src).and_then(|o| o.get(sport)).cloned()),
-                        }
+    let mut widths = HashMap::new();
+    let mut result = Vec::with_capacity(order.len());
+    for c in order {
+        let emitted = regions.emit(
+            c,
+            out_channels,
+            writes.get(&c).map(Vec::as_slice).unwrap_or_default(),
+            &mut widths,
+            |src| {
+                regions.endpoints(src).map(move |e| {
+                    if comp[&e.src.0] == c {
+                        Feed::Wire(e.src)
+                    } else {
+                        Feed::Read(e)
                     }
-                }
-                // `None` iff no summand materialized a signal, whether
-                // unconnected, an unsourced boundary or a dangling port. Hybrid
-                // inputs then fall back to their param, exactly when the Steel
-                // side keeps it driven.
-                inputs.push((!sigs.is_empty()).then(|| sum_signals(&mut builder, &sigs)));
-            }
-            let path = graph[n].node_path(n.index());
-            let outs = dsp.ugens(&path, &inputs, &mut builder);
-            debug_assert_eq!(
-                outs.len(),
-                dsp.n_dsp_outputs(),
-                "a node must return one Signal per dsp output port",
-            );
-            record_port_shapes(&mut shapes, &builder, &path, &outs);
-            outputs.insert(n, outs);
-        }
-
-        // Emit the region's bus writes. Lift each channel to audio, apply one
-        // driver fade gain per param path and write to a bus-index param.
-        let mut fades: HashMap<Vec<usize>, InputRef> = HashMap::new();
-        let mut bus_writes = Vec::with_capacity(writes.len());
-        for (bus, (src, port)) in writes {
-            let sig = outputs
-                .get(&src)
-                .and_then(|o| o.get(port))
-                .cloned()
-                .unwrap_or_else(|| Signal::silent(1));
-            let (path, label, output) = bus_param_at(graph, bus);
-            let fade = *fades
-                .entry(path.clone())
-                .or_insert_with(|| builder.push_fade_gain(&path, FadeSink::Bus));
-            let bus_param = builder.push_control_param(&path, &label);
-            let mut out_inputs = vec![InputRef::Param(bus_param)];
-            for ch in sig.channels() {
-                let ch = builder.ensure_audio(ch);
-                let mul = builder.push_unit(UnitSpec {
-                    name: "BinaryOpUGen".to_string(),
-                    rate: Rate::Audio,
-                    inputs: vec![ch, fade],
-                    num_outputs: 1,
-                    special_index: 2,
-                });
-                out_inputs.push(InputRef::Unit {
-                    unit: mul,
-                    output: 0,
-                });
-            }
-            let unit = builder.push_unit(UnitSpec::new("Out", Rate::Audio, out_inputs, 0));
-            bus_writes.push(BusBinding {
-                node_path: path,
-                channels: sig.width(),
-                unit: unit as usize,
-                param: bus_param as usize,
-                output,
-            });
-            bus_width.insert(bus, sig.width());
-        }
-
-        // A stable region identity from its sink and boundary roles and node
-        // paths. An endpoint bus also hashes its output port. A classic bus
-        // hashes nothing extra, so its region key is stable.
-        let mut h = DefaultHasher::new();
-        for s in &region_sinks {
-            (0u8, graph[*s].node_path(s.index())).hash(&mut h);
-        }
-        for w in &bus_writes {
-            (1u8, &w.node_path).hash(&mut h);
-            if let Some(o) = w.output {
-                o.hash(&mut h);
-            }
-        }
-        for r in &bus_reads {
-            (2u8, &r.node_path).hash(&mut h);
-            if let Some(o) = r.output {
-                o.hash(&mut h);
-            }
-        }
-        let key = h.finish();
-
-        let name = format!("{name_prefix}-{key:016x}");
-        let Finished {
-            def,
-            params,
-            monitors,
-            gains,
-            buffers,
-        } = builder.finish(name);
-        regions.push(RegionDerived {
-            key,
-            derived: Derived {
-                def,
-                params,
-                monitors,
-                gains,
-                buffers,
-                shapes,
+                })
             },
-            bus_writes,
-            bus_reads,
+            |e| {
+                let label = if e.bus.is_some() {
+                    "bus".to_string()
+                } else {
+                    format!("bus{}", e.src.1)
+                };
+                (path(e), label)
+            },
+        );
+        let key = emitted.key(|e, h| {
+            path(e).hash(h);
+            if e.bus.is_none() {
+                e.src.1.hash(h);
+            }
+        });
+        let mut derived = emitted.derived;
+        derived.def.name = format!("{name_prefix}-{key:016x}");
+        result.push(RegionDerived {
+            key,
+            derived,
+            bus_writes: emitted.writes.into_iter().map(binding).collect(),
+            bus_reads: emitted.reads.into_iter().map(binding).collect(),
         });
     }
-    Ok(regions)
-}
-
-/// The param path, label and endpoint port of a region bus. A classic bus is
-/// keyed by the effective `~bus` node with the plain `"bus"` label. An
-/// endpoint bus is keyed by its source node with a port-suffixed `"bus{port}"`
-/// label, matching the instancing pipeline's `Src` convention.
-fn bus_param_at<N: ToNodeDsp>(
-    graph: &Graph<N>,
-    bus: RegionBus,
-) -> (Vec<usize>, String, Option<usize>) {
-    match bus {
-        RegionBus::Bus(b) => (graph[b].node_path(b.index()), "bus".to_string(), None),
-        RegionBus::Src(s, port) => (
-            graph[s].node_path(s.index()),
-            format!("bus{port}"),
-            Some(port),
-        ),
-    }
+    Ok(result)
 }
 
 /// The content-addressed name for a def with the given [`structural_sig`].
