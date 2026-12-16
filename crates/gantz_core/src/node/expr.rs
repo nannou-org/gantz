@@ -2,7 +2,10 @@ use crate::node::{self, Node};
 use gantz_nodetag::NodeTag;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt, str::FromStr};
-use steel::{parser::lexer::TokenStream, steel_vm::engine::Engine};
+use steel::{
+    parser::{ast::Begin, lexer::TokenStream, parser::SyntaxObject, tokens::TokenType},
+    steel_vm::engine::Engine,
+};
 use thiserror::Error;
 
 /// A simple node that allows for representing expressions as nodes.
@@ -239,11 +242,7 @@ pub(crate) fn names_state(src: &str) -> bool {
 ///
 /// Regular `$var` variables substitute the binding name when connected and
 /// `'()` when unconnected.
-pub(crate) fn interpolate_tokens(
-    tts: TokenStream,
-    vars: &[String],
-    inputs: &[Option<String>],
-) -> String {
+fn interpolate_tokens(tts: TokenStream, vars: &[String], inputs: &[Option<String>]) -> String {
     let var_to_index: std::collections::HashMap<&str, usize> = vars
         .iter()
         .enumerate()
@@ -276,6 +275,21 @@ pub(crate) fn interpolate_tokens(
     tokens.collect::<Vec<_>>().join(" ")
 }
 
+/// Substitute inputs and wrap multiple forms in a single `begin`.
+pub(super) fn interpolated_expr(
+    src: &str,
+    vars: &[String],
+    inputs: &[Option<String>],
+) -> node::ExprResult {
+    let tokens = TokenStream::new(src, true, None);
+    let source = interpolate_tokens(tokens, vars, inputs);
+    let mut forms = Engine::emit_ast(&source).map_err(node::ExprError::custom)?;
+    if forms.len() == 1 {
+        return Ok(forms.remove(0));
+    }
+    Ok(Begin::new(forms, SyntaxObject::default(TokenType::Begin)).into())
+}
+
 impl Node for Expr {
     fn n_inputs(&self, _ctx: node::MetaCtx) -> usize {
         // Always expose at least one input. With no `$vars`, the single input
@@ -288,24 +302,7 @@ impl Node for Expr {
     }
 
     fn expr(&self, ctx: node::ExprCtx<'_, '_>) -> node::ExprResult {
-        let tts = TokenStream::new(&self.src, true, None);
-
-        let new_src = interpolate_tokens(tts, &self.vars, ctx.inputs());
-
-        let exprs = steel::steel_vm::engine::Engine::emit_ast(&new_src)
-            .map_err(|e| node::ExprError::custom(e))?;
-
-        if exprs.len() == 1 {
-            Ok(exprs.into_iter().next().unwrap())
-        } else {
-            let exprs = exprs
-                .iter()
-                .map(|expr| format!("{expr}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let out_src = format!("(begin {})", exprs);
-            node::parse_expr(&out_src)
-        }
+        interpolated_expr(&self.src, &self.vars, ctx.inputs())
     }
 
     /// Only generate the state binding if the expr references `state`.
@@ -404,6 +401,22 @@ fn invalid_expr_source_is_rejected() {
 #[cfg(test)]
 fn no_lookup(_: &gantz_ca::ContentAddr) -> Option<&'static dyn Node> {
     None
+}
+
+#[test]
+fn multi_form_nodes_share_input_substitution_and_begin() {
+    let outputs = node::Conns::try_from([true]).unwrap();
+    let src = "(set! state $x) (list 0 state)";
+    let expr = Expr::new(src).unwrap();
+    let branch = node::Branch::new(src, vec![outputs]).unwrap();
+    let inputs = [Some("value".to_owned())];
+    for node in [&expr as &dyn Node, &branch] {
+        let ctx = node::ExprCtx::new(&no_lookup, &[], &inputs, &outputs, &outputs);
+        assert_eq!(
+            node.expr(ctx).unwrap().to_string(),
+            "(begin (set! state value) (list 0 state))"
+        );
+    }
 }
 
 #[test]

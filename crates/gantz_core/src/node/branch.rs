@@ -2,7 +2,6 @@ use crate::node::{self, Conns, Node};
 use gantz_nodetag::NodeTag;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use steel::parser::lexer::TokenStream;
 use thiserror::Error;
 
 /// A node that conditionally activates different subsets of its outputs.
@@ -35,25 +34,7 @@ impl<'de> Deserialize<'de> for Branch {
             branches: Vec<Conns>,
         }
         let data = BranchData::deserialize(deserializer)?;
-        if data.branches.is_empty() {
-            return Err(serde::de::Error::custom(
-                "branches must have at least 1 entry",
-            ));
-        }
-        let out_len = data.branches[0].len();
-        if out_len < 1 || out_len > 16 {
-            return Err(serde::de::Error::custom(format!(
-                "output count must be in 1..=16, got {out_len}",
-            )));
-        }
-        for (i, conns) in data.branches.iter().enumerate().skip(1) {
-            if conns.len() != out_len {
-                return Err(serde::de::Error::custom(format!(
-                    "branch {i} has {} outputs but branch 0 has {out_len}",
-                    conns.len(),
-                )));
-            }
-        }
+        validate_masks(&data.branches).map_err(serde::de::Error::custom)?;
         let vars = super::expr::vars_from_src(&data.src);
         Ok(Branch {
             src: data.src,
@@ -101,22 +82,7 @@ impl Branch {
     /// Returns an `Err` if validation fails or the expression cannot be parsed.
     pub fn new(src: impl Into<String>, branches: Vec<Conns>) -> Result<Self, BranchNewError> {
         let src: String = src.into();
-        if branches.is_empty() {
-            return Err(BranchNewError::NoBranches);
-        }
-        let out_len = branches[0].len();
-        if out_len < 1 || out_len > 16 {
-            return Err(BranchNewError::InvalidOutputs(out_len));
-        }
-        for (ix, conns) in branches.iter().enumerate().skip(1) {
-            if conns.len() != out_len {
-                return Err(BranchNewError::ConnsLenMismatch {
-                    ix,
-                    expected: out_len,
-                    actual: conns.len(),
-                });
-            }
-        }
+        validate_masks(&branches)?;
         let vars = super::expr::vars_from_src(&src);
         // Validate that the source parses successfully.
         let exprs = steel::steel_vm::engine::Engine::emit_ast(&src)?;
@@ -239,21 +205,7 @@ impl Node for Branch {
     }
 
     fn expr(&self, ctx: node::ExprCtx<'_, '_>) -> node::ExprResult {
-        let tts = TokenStream::new(&self.src, true, None);
-        let new_src = super::expr::interpolate_tokens(tts, &self.vars, ctx.inputs());
-        let exprs = steel::steel_vm::engine::Engine::emit_ast(&new_src)
-            .map_err(|e| node::ExprError::custom(e))?;
-        if exprs.len() == 1 {
-            Ok(exprs.into_iter().next().unwrap())
-        } else {
-            let exprs = exprs
-                .iter()
-                .map(|expr| format!("{expr}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let out_src = format!("(begin {})", exprs);
-            node::parse_expr(&out_src)
-        }
+        super::expr::interpolated_expr(&self.src, &self.vars, ctx.inputs())
     }
 
     /// Only generate the state binding if the expr references `state`.
@@ -272,6 +224,24 @@ impl fmt::Display for Branch {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.src)
     }
+}
+
+fn validate_masks(branches: &[Conns]) -> Result<(), BranchNewError> {
+    let first = branches.first().ok_or(BranchNewError::NoBranches)?;
+    let expected = first.len();
+    if !(1..=16).contains(&expected) {
+        return Err(BranchNewError::InvalidOutputs(expected));
+    }
+    for (ix, conns) in branches.iter().enumerate().skip(1) {
+        if conns.len() != expected {
+            return Err(BranchNewError::ConnsLenMismatch {
+                ix,
+                expected,
+                actual: conns.len(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
