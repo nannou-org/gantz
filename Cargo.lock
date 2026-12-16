@@ -4134,8 +4134,6 @@ version = "0.6.0"
 dependencies = [
  "egui",
  "egui_extras",
- "egui_graph",
- "egui_plot",
  "gantz_ca",
  "gantz_core",
  "gantz_edit",

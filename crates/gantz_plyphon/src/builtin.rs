@@ -20,7 +20,7 @@ pub fn builtins() -> Vec<Builtin> {
     ];
     let units = crate::units::UNITS
         .iter()
-        .map(|desc| builtin(desc.keyword, &UnitNode::from_desc(desc)));
+        .map(|desc| builtin(desc.keyword, &UnitNode::from_table_row(desc)));
     bespoke.into_iter().chain(units).collect()
 }
 
