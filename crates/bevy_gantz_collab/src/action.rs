@@ -34,7 +34,7 @@ use gantz_core::datum::Datum;
 use gantz_core::node;
 use gantz_egui::DynResponse;
 use gantz_egui::action::{Action, Source};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -132,6 +132,26 @@ pub struct ActionInbox {
 }
 
 impl ActionInbox {
+    /// An open VM can outlive membership. Keep its write stamps until both
+    /// the session and the open branch are gone.
+    fn retain_stamps<'a>(
+        &mut self,
+        open: impl Iterator<Item = &'a head::HeadRef>,
+        live: impl Fn(&SessionId) -> bool,
+    ) {
+        if self.last_applied.is_empty() {
+            return;
+        }
+        let names: HashSet<_> = open
+            .filter_map(|hr| match &hr.0 {
+                ca::Head::Branch(name) => Some(name),
+                ca::Head::Commit(_) => None,
+            })
+            .collect();
+        self.last_applied
+            .retain(|(session, name, _), _| live(session) || names.contains(name));
+    }
+
     /// Queue a received action for application. The queue is bounded.
     pub(crate) fn receive(&mut self, inbound: InboundAction) {
         if self.queue.len() >= INBOX_CAP {
@@ -245,29 +265,21 @@ pub(crate) fn forget_session_actions(
 ) {
     let id = trigger.event().session;
     inbox.queue.retain(|action| action.session != id);
-    inbox.last_applied.retain(|(s, name, _), _| {
-        *s != id
-            || open
-                .iter()
-                .any(|hr| matches!(&hr.0, ca::Head::Branch(n) if n == name))
-    });
+    inbox.retain_stamps(open.iter(), |s| *s != id);
     outbox.pending.retain(|(s, ..), _| *s != id);
     outbox.last_sent.retain(|(s, ..), _| *s != id);
     outbox.evals.retain(|(s, ..)| *s != id);
     outbox.seq.remove(&id);
 }
 
-/// Release write stamps kept across leave when the head closes.
-pub(crate) fn forget_closed_head_actions(
-    trigger: On<head::ClosedEvent>,
+/// A tab can close or navigate away from the branch after leaving a session.
+pub(crate) fn prune_write_stamps<E: Event>(
+    _: On<E>,
+    open: Query<&head::HeadRef, With<head::OpenHead>>,
     sessions: Res<CollabSessions>,
     mut inbox: ResMut<ActionInbox>,
 ) {
-    if let ca::Head::Branch(name) = &trigger.event().head {
-        inbox
-            .last_applied
-            .retain(|(s, n, _), _| n != name || sessions.sessions.contains_key(s));
-    }
+    inbox.retain_stamps(open.iter(), |s| sessions.sessions.contains_key(s));
 }
 
 // Capture observers
@@ -820,6 +832,34 @@ mod tests {
         assert_eq!(outbox.evals[0].0, staying);
     }
 
+    #[test]
+    fn navigating_away_releases_the_departed_session_stamps() {
+        let (mut world, head, session, name) = capture_world();
+        world.init_resource::<CollabSessions>();
+        world.init_resource::<ActionInbox>();
+        world.add_observer(forget_session_actions);
+        world.add_observer(prune_write_stamps::<head::ChangedEvent>);
+        world.entity_mut(head).insert(head::OpenHead);
+        let stamp = (42, PeerId([1; 32]));
+        world
+            .resource_mut::<ActionInbox>()
+            .last_applied
+            .insert((session, name.clone(), vec![0]), stamp);
+        world.trigger(LeaveSessionEvent { session });
+        assert_eq!(world.resource::<ActionInbox>().last_applied.len(), 1);
+        let next = ca::Head::Branch("other".parse().unwrap());
+        world.entity_mut(head).insert(head::HeadRef(next.clone()));
+        world.trigger(head::ChangedEvent {
+            entity: head,
+            old_head: ca::Head::Branch(name),
+            new_head: next,
+            old_commit: None,
+            new_commit: None,
+            same_graph: false,
+        });
+        assert!(world.resource::<ActionInbox>().last_applied.is_empty());
+    }
+
     fn push_entrypoint(path: &[node::Id]) -> Entrypoint {
         let source = EvalSource {
             path: path.to_vec(),
@@ -935,7 +975,7 @@ mod tests {
         world.init_resource::<CollabRuntime>();
         world.add_observer(crate::on_leave_session);
         world.add_observer(forget_session_actions);
-        world.add_observer(forget_closed_head_actions);
+        world.add_observer(prune_write_stamps::<head::ClosedEvent>);
         let graph = replay_graph();
         let addr = ca::graph_addr(&graph);
         world.resource_mut::<Registry>().commit_graph_to_name(
