@@ -555,7 +555,7 @@ where
                             else {
                                 continue;
                             };
-                            let Ok(inst) = codec.reify(weight) else {
+                            let Ok(inst) = data.instances.get_or_reify(codec, ix, weight) else {
                                 continue;
                             };
                             labels.insert(path, inst.node.name(env).to_string());
@@ -661,9 +661,10 @@ fn render_node_view<Access>(
             };
             data.graph
                 .node_weight(graph_scene::NodeIndex::new(ix))
-                .is_some_and(|w| match data.instances.peek(ix, w) {
-                    Some(inst) => inst.node.view_no_margin(),
-                    None => codec.reify(w).is_ok_and(|inst| inst.node.view_no_margin()),
+                .is_some_and(|w| {
+                    data.instances
+                        .get_or_reify(codec, ix, w)
+                        .is_ok_and(|inst| inst.node.view_no_margin())
                 })
         })
         .unwrap_or(false);
@@ -696,7 +697,7 @@ fn render_node_view<Access>(
                             return None;
                         };
                         let (inlets, outlets) =
-                            crate::inlet_outlet_ids(env, data.graph, Some(&*data.instances));
+                            crate::inlet_outlet_ids(env, codec, data.graph, data.instances);
                         let n_id = graph_scene::NodeIndex::new(n_ix);
                         let weight = data.graph.node_weight(n_id)?;
                         // Panes render sequentially, so each take and
@@ -852,26 +853,11 @@ where
         return;
     };
     let env = gantz.env;
-    let codec = gantz.codec;
     let payloads = pane_ui(ui, |ui| {
         access.with_head_mut(&head, |data| {
             let (role, val) = gui_marker_tree(&head, data.graph, data.vm, ui)?;
             let decoded = gantz_ui::codec::steel::decode(&val, &gantz_ui::Limits::default());
-            let payloads = match role {
-                // The node-body surfaces preview inside the node
-                // chrome, as a reference to this graph shows them.
-                crate::node::GuiRole::Body | crate::node::GuiRole::Compact => {
-                    gui_preview_node(env, codec, &head, data.graph, data.vm, &decoded, ui)
-                }
-                crate::node::GuiRole::View | crate::node::GuiRole::Inspector => {
-                    egui::ScrollArea::both()
-                        .show(ui, |ui| {
-                            gui_preview_tree(env, codec, &head, data.graph, data.vm, &decoded, ui)
-                        })
-                        .inner
-                }
-            };
-            Some(payloads)
+            Some(gui_preview_tree(env, &head, data, role, &decoded, ui))
         })
     })
     .inner;
@@ -896,34 +882,28 @@ struct TimelineNode {
 /// A node whose element has no name takes the name of the node and its index.
 fn timeline_nodes(
     env: &Env<'_>,
-    codec: &crate::node::NodeCodec,
     graph: &gantz_ca::DataGraph,
-    instances: &crate::node::NodeInstances,
+    instances: &mut crate::node::NodeInstances,
 ) -> Vec<TimelineNode> {
     use petgraph::visit::{IntoNodeReferences, NodeRef};
     let get_node = |ca: &gantz_ca::ContentAddr| env.node(ca);
     let meta = gantz_core::node::MetaCtx::new(&get_node);
-    let timeline = |ix: node::Id, inst: &crate::node::NodeUiInstance| {
-        let def = crate::node::DefNode::of(&inst.node)?;
-        let Some(gantz_ui::Element::Timeline(elem)) = def.pane() else {
-            return None;
-        };
-        let named = elem.name.clone().filter(|name| !name.is_empty());
-        Some(TimelineNode {
-            ix,
-            elem: elem.clone(),
-            name: named.unwrap_or_else(|| format!("{} {ix}", inst.node.name(env))),
-            n_inputs: gantz_core::Node::n_inputs(&*inst.node, meta),
-        })
-    };
     graph
         .node_references()
         .filter_map(|n| {
             let ix = n.id().index();
-            match instances.peek(ix, n.weight()) {
-                Some(inst) => timeline(ix, inst),
-                None => timeline(ix, &codec.reify(n.weight()).ok()?),
-            }
+            let inst = instances.get_or_reify(env.codec, ix, n.weight()).ok()?;
+            let def = crate::node::DefNode::of(&inst.node)?;
+            let Some(gantz_ui::Element::Timeline(elem)) = def.pane() else {
+                return None;
+            };
+            let named = elem.name.clone().filter(|name| !name.is_empty());
+            Some(TimelineNode {
+                ix,
+                elem: elem.clone(),
+                name: named.unwrap_or_else(|| format!("{} {ix}", inst.node.name(env))),
+                n_inputs: gantz_core::Node::n_inputs(&*inst.node, meta),
+            })
         })
         .collect()
 }
@@ -947,10 +927,9 @@ where
         return;
     };
     let env = gantz.env;
-    let codec = gantz.codec;
     let payloads = pane_ui(ui, |ui| {
         access.with_head_mut(&head, |data| {
-            let nodes = timeline_nodes(env, codec, data.graph, data.instances);
+            let nodes = timeline_nodes(env, data.graph, data.instances);
             if nodes.is_empty() {
                 ui.centered_and_justified(|ui| ui.weak("no timeline node in this graph"));
                 return vec![];
@@ -963,7 +942,8 @@ where
                     name: node.name.clone(),
                 })
                 .collect();
-            let (inlets, outlets) = crate::inlet_outlet_ids(env, data.graph, Some(data.instances));
+            let (inlets, outlets) =
+                crate::inlet_outlet_ids(env, env.codec, data.graph, data.instances);
             let mut writes = Vec::new();
             let mut ctx = NodeCtx::new(
                 env,
@@ -1179,30 +1159,6 @@ fn read_dropped_file(file: &egui::DroppedFile) -> Option<Vec<u8>> {
     None
 }
 
-/// The input and output counts for pull and push evaluations in GUI Preview.
-///
-/// Nodes reify transiently through the codec. A weight with an unknown tag
-/// fails to reify and reports no count.
-fn node_socket_counts(
-    registry: &Env<'_>,
-    codec: &crate::node::NodeCodec,
-    g: &gantz_ca::DataGraph,
-) -> HashMap<node::Id, (usize, usize)> {
-    use gantz_core::Node;
-    use petgraph::visit::{IntoNodeReferences, NodeRef};
-    let get_node = |ca: &gantz_ca::ContentAddr| registry.node(ca);
-    let ctx = gantz_core::node::MetaCtx::new(&get_node);
-    g.node_references()
-        .filter_map(|n| {
-            let inst = codec.reify(n.weight()).ok()?;
-            Some((
-                n.id().index(),
-                (inst.node.n_inputs(ctx), inst.node.n_outputs(ctx)),
-            ))
-        })
-        .collect()
-}
-
 /// The column the GUI Tree pane wraps the printed tree at.
 const GUI_TREE_WIDTH: usize = 80;
 
@@ -1293,23 +1249,16 @@ fn gui_marker_tree(
 
 /// Render a decoded body tree inside the node chrome a reference to `head`
 /// has in a scene: the node frame with the graph's inlet and outlet sockets
-/// and their docs. The node is static and centred in the pane. The returned
-/// payloads are the tree's, see [`gui_preview_tree`].
-fn gui_preview_node(
+/// and their docs. The node is static and centred in the pane.
+fn gui_preview_node<R>(
     env: &Env<'_>,
-    codec: &crate::node::NodeCodec,
     head: &gantz_ca::Head,
-    graph: &gantz_ca::DataGraph,
-    vm: &mut Engine,
-    decoded: &gantz_ui::Decoded,
+    head_ca: Option<gantz_ca::ContentAddr>,
+    inputs: usize,
+    outputs: usize,
     ui: &mut egui::Ui,
-) -> Vec<crate::response::DynResponse> {
-    let (inlets, outlets) = crate::inlet_outlet_ids(env, graph, None);
-    let head_ca: Option<gantz_ca::ContentAddr> = env
-        .registry
-        .head_commit(head)
-        .map(|commit| commit.graph.into());
-
+    show_tree: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     // Centre on the size measured last frame. The first frame draws at the
     // top left.
     let size_id = egui::Id::new(("gantz-gui-preview-node-size", head));
@@ -1323,12 +1272,12 @@ fn gui_preview_node(
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
 
     let resp = egui_graph::node::Node::from_id(egui_graph::NodeId(0))
-        .inputs(inlets.len())
-        .outputs(outlets.len())
+        .inputs(inputs)
+        .outputs(outputs)
         .flow(egui::Direction::TopDown)
         .max_width(f32::INFINITY)
         .show_static(&mut child, |uictx| {
-            uictx.framed(|ui, _sockets| gui_preview_tree(env, codec, head, graph, vm, decoded, ui))
+            uictx.framed(|ui, _sockets| show_tree(ui))
         });
     ui.ctx()
         .data_mut(|d| d.insert_temp(size_id, resp.inner.response.rect.size()));
@@ -1364,14 +1313,20 @@ fn gui_preview_node(
 /// returned payloads carry the tree's push evaluations and state writes.
 fn gui_preview_tree(
     env: &Env<'_>,
-    codec: &crate::node::NodeCodec,
     head: &gantz_ca::Head,
-    graph: &gantz_ca::DataGraph,
-    vm: &mut Engine,
+    data: crate::HeadDataMut<'_>,
+    role: crate::node::GuiRole,
     decoded: &gantz_ui::Decoded,
     ui: &mut egui::Ui,
 ) -> Vec<crate::response::DynResponse> {
-    let (inlets, outlets) = crate::inlet_outlet_ids(env, graph, None);
+    use gantz_core::Node;
+    let crate::HeadDataMut {
+        graph,
+        vm,
+        instances,
+        ..
+    } = data;
+    let (inlets, outlets) = crate::inlet_outlet_ids(env, env.codec, graph, instances);
     // The focused head's committed graph address. Resolver hops into
     // instances go through the registry, since instances always resolve
     // committed children.
@@ -1379,13 +1334,20 @@ fn gui_preview_tree(
         .registry
         .head_commit(head)
         .map(|commit| commit.graph.into());
-    let counts = node_socket_counts(env, codec, graph);
+    // The role scan cached every known node. Only query socket counts for
+    // bindings that request an evaluation.
+    let get_node = |ca: &gantz_ca::ContentAddr| env.node(ca);
+    let meta = node::MetaCtx::new(&get_node);
+    let root_node = |ix| {
+        let weight = graph.node_weight(graph_scene::NodeIndex::new(ix))?;
+        instances.peek(ix, weight)
+    };
     let n_inputs = |p: &[node::Id]| match p {
-        [ix] => Some(counts.get(ix)?.0),
+        [ix] => Some(root_node(*ix)?.node.n_inputs(meta)),
         _ => crate::reg::n_inputs_at(env, head_ca.as_ref()?, p),
     };
     let n_outputs = |p: &[node::Id]| match p {
-        [ix] => Some(counts.get(ix)?.1),
+        [ix] => Some(root_node(*ix)?.node.n_outputs(meta)),
         _ => crate::reg::n_outputs_at(env, head_ca.as_ref()?, p),
     };
     let ref_gui = |chain: &[node::Id]| -> Option<node::Id> {
@@ -1395,11 +1357,27 @@ fn gui_preview_tree(
     let mut writes = Vec::new();
     let mut node_ctx = NodeCtx::new(env, graph, &[], &inlets, &outlets, &[], vm, &mut writes);
     let root_id = egui::Id::new(("gantz-gui-preview", head));
-    let r = crate::ui_tree::UiTree::new(root_id)
-        .n_inputs(&n_inputs)
-        .n_outputs(&n_outputs)
-        .ref_gui(&ref_gui)
-        .show(&decoded.root, &mut node_ctx, ui);
+    let show_tree = |ui: &mut egui::Ui| {
+        crate::ui_tree::UiTree::new(root_id)
+            .n_inputs(&n_inputs)
+            .n_outputs(&n_outputs)
+            .ref_gui(&ref_gui)
+            .show(&decoded.root, &mut node_ctx, ui)
+    };
+    let r = match role {
+        crate::node::GuiRole::Body | crate::node::GuiRole::Compact => gui_preview_node(
+            env,
+            head,
+            head_ca,
+            inlets.len(),
+            outlets.len(),
+            ui,
+            show_tree,
+        ),
+        crate::node::GuiRole::View | crate::node::GuiRole::Inspector => {
+            egui::ScrollArea::both().show(ui, show_tree).inner
+        }
+    };
     let mut payloads = r.payloads;
     payloads.extend(
         writes
@@ -1740,7 +1718,7 @@ pub(super) fn node_inspector<'a>(
             .show(ui, |ui| {
                 let graph = &mut *root;
                 let ids: Vec<_> = graph.node_identifiers().collect();
-                let (inlets, outlets) = crate::inlet_outlet_ids(registry, graph, Some(&*instances));
+                let (inlets, outlets) = crate::inlet_outlet_ids(registry, codec, graph, instances);
                 // The rect of the first selected node, used to scroll to it.
                 let mut selected_rect: Option<egui::Rect> = None;
                 // VM-state writes recorded by each node's `NodeCtx`. They
@@ -1913,6 +1891,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_role_scan_caches_current_nodes_for_preview_socket_queries() {
+        use crate::node::{NodeInstances, kind};
+        use gantz_core::{
+            Node,
+            data::erase_node_typed,
+            node::graph::{Inlet, Outlet},
+        };
+        let parts = EnvParts::new();
+        let codec = NodeCodec::new(Default::default(), [kind::<Inlet>(), kind::<Outlet>()]);
+        let env = Env {
+            codec: &codec,
+            ..parts.env()
+        };
+        let mut graph = gantz_ca::DataGraph::default();
+        let ix = graph.add_node(erase_node_typed(&Inlet::default()).unwrap());
+        let mut instances = NodeInstances::default();
+        let get_node = |ca: &gantz_ca::ContentAddr| env.node(ca);
+        let meta = node::MetaCtx::new(&get_node);
+        let mut scan = |graph: &gantz_ca::DataGraph| {
+            let ids = crate::inlet_outlet_ids(&env, &codec, graph, &mut instances);
+            let inputs = instances
+                .peek(ix.index(), &graph[ix])
+                .map(|inst| inst.node.n_inputs(meta));
+            (ids, inputs)
+        };
+        assert_eq!(scan(&graph), ((vec![0], vec![]), Some(0)));
+        graph[ix] = erase_node_typed(&Outlet::default()).unwrap();
+        assert_eq!(scan(&graph), ((vec![], vec![0]), Some(1)));
+        graph[ix].tag = "Unknown".into();
+        assert_eq!(scan(&graph), ((vec![], vec![]), None));
+    }
+
     /// A graph of two unconnected `expr` nodes.
     fn two_exprs() -> gantz_ca::DataGraph {
         let expr = |src| {
@@ -1923,6 +1934,24 @@ mod tests {
         graph.add_node(expr("(+ 1 2)"));
         graph.add_node(expr("(+ 3 4)"));
         graph
+    }
+
+    #[test]
+    fn the_scene_role_scan_respects_the_scene_codec() {
+        let parts = EnvParts::new();
+        let env = parts.env();
+        let scene_codec = NodeCodec::new(Default::default(), []);
+        let mut graph = two_exprs();
+        let mut instances = crate::node::NodeInstances::default();
+        let mut vm = Engine::new_base();
+        let mut view = gantz_edit::SceneView::default();
+        let mut state = graph_scene::GraphSceneState::default();
+        let _ = egui::Context::default().run_ui(Default::default(), |ui| {
+            let scene = GraphScene::new(&env, &scene_codec, &mut graph, &mut instances);
+            let response = scene.show(&mut view, &mut state, &mut vm, ui);
+            assert_eq!(response.nodes.len(), 2);
+        });
+        assert!(instances.is_empty(), "only the environment knows expr");
     }
 
     /// The scene keeps its egui state under the caller's id, whatever the
