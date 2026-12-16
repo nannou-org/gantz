@@ -760,7 +760,7 @@ fn nodes(
     let get_node = |ca: &gantz_ca::ContentAddr| registry.node(ca);
     let meta_ctx = gantz_core::node::MetaCtx::new(&get_node);
     let node_ids: Vec<_> = graph.node_identifiers().collect();
-    let (inlets, outlets) = crate::inlet_outlet_ids(registry, graph, Some(&*instances));
+    let (inlets, outlets) = crate::inlet_outlet_ids(registry, graph, instances);
     let mut node_responses = Vec::with_capacity(node_ids.len());
     let mut nodes_to_reset = Vec::new();
     let mut request_layout = false;
@@ -903,10 +903,6 @@ fn nodes(
             }
         }
 
-        // Node context menu. `instances` is reborrowed shared so the stateful
-        // probe below can peek other nodes' cached instances. The mutable take
-        // above and put below sit outside this borrow.
-        let instances_ref: &NodeInstances = instances;
         response.context_menu(|ui| {
             let selected = &state.interaction.selection.nodes;
             let target: HashSet<NodeIndex> = if selected.contains(&n_id) {
@@ -1041,19 +1037,18 @@ fn nodes(
                         );
                     });
                 }
-                // The reset target may include other selected nodes. Peek each
-                // one's cached instance to ask whether any is stateful. A miss
-                // reifies transiently. This node's own entry always misses,
-                // since it is taken out for the duration of the iteration.
+                // This node is out of the cache until the menu closes.
                 let stateful = target.iter().any(|&n| {
-                    graph
-                        .node_weight(n)
-                        .is_some_and(|w| match instances_ref.peek(n.index(), w) {
-                            Some(inst) => inst.node.stateful(meta_ctx),
-                            None => codec
-                                .reify(w)
-                                .is_ok_and(|inst| inst.node.stateful(meta_ctx)),
-                        })
+                    if n == n_id {
+                        return instance
+                            .as_ref()
+                            .is_some_and(|entry| entry.inst.node.stateful(meta_ctx));
+                    }
+                    graph.node_weight(n).is_some_and(|weight| {
+                        instances
+                            .get_or_reify(codec, n.index(), weight)
+                            .is_ok_and(|inst| inst.node.stateful(meta_ctx))
+                    })
                 });
                 if stateful || locked {
                     ui.separator();

@@ -23,7 +23,7 @@
 use crate::node::{NodeCodec, NodeUiInstance};
 use gantz_ca::{ContentAddr, NodeData};
 use gantz_core::data::ReifyNodeError;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 /// A cached reified instance paired with the weight it was reified from.
 pub struct InstanceEntry {
@@ -57,7 +57,46 @@ pub struct NodeInstances {
     warned: HashSet<ContentAddr>,
 }
 
+impl InstanceEntry {
+    fn reify(codec: &NodeCodec, data: &NodeData) -> Result<Self, ReifyNodeError> {
+        let inst = codec.reify(data)?;
+        let (baseline, lost) = match inst.erase() {
+            Ok(roundtrip) => (roundtrip.content_addr(), data.lost_in(&roundtrip)),
+            Err(_) => (data.content_addr(), Vec::new()),
+        };
+        Ok(Self {
+            src: data.clone(),
+            inst,
+            baseline,
+            lost,
+        })
+    }
+}
+
 impl NodeInstances {
+    /// Borrow the current instance. A read-only pane can populate the cache
+    /// even when no graph scene is open.
+    pub(crate) fn get_or_reify(
+        &mut self,
+        codec: &NodeCodec,
+        n_ix: usize,
+        data: &NodeData,
+    ) -> Result<&NodeUiInstance, ReifyNodeError> {
+        let entry = match self.entries.entry(n_ix) {
+            Entry::Occupied(slot) if slot.get().src == *data => slot,
+            slot => match InstanceEntry::reify(codec, data) {
+                Ok(entry) => slot.insert_entry(entry),
+                Err(err) => {
+                    if let Entry::Occupied(stale) = slot {
+                        stale.remove();
+                    }
+                    return Err(err);
+                }
+            },
+        };
+        Ok(&entry.into_mut().inst)
+    }
+
     /// Remove and return the entry for the node at index `n_ix`. It is the
     /// cached entry when its witness equals `data`. Otherwise it is a
     /// freshly reified one with `src` cloned from `data`. Any stale entry is
@@ -76,17 +115,7 @@ impl NodeInstances {
                 return Ok(entry);
             }
         }
-        let inst = codec.reify(data)?;
-        let (baseline, lost) = match inst.erase() {
-            Ok(roundtrip) => (roundtrip.content_addr(), data.lost_in(&roundtrip)),
-            Err(_) => (data.content_addr(), Vec::new()),
-        };
-        Ok(InstanceEntry {
-            src: data.clone(),
-            inst,
-            baseline,
-            lost,
-        })
+        InstanceEntry::reify(codec, data)
     }
 
     /// Write an edited entry's node into `weight`, then restore the entry.
@@ -234,6 +263,28 @@ mod tests {
     /// one.
     fn inst_ptr(entry: &InstanceEntry) -> *const () {
         &*entry.inst.node as *const dyn crate::NodeUi as *const ()
+    }
+
+    #[test]
+    fn read_only_probes_share_instances_with_edits_and_evict_stale_entries() {
+        let codec = codec();
+        let old = expr_data("(+ $l $r)");
+        let new = expr_data("(* $l $r)");
+        let mut cache = NodeInstances::default();
+        cache.get_or_reify(&codec, 0, &old).unwrap();
+        let entry = cache.take(&codec, 0, &old).unwrap();
+        let ptr = inst_ptr(&entry);
+        cache.put(0, entry);
+        let hit = cache.get_or_reify(&codec, 0, &old).unwrap();
+        assert_eq!(&*hit.node as *const dyn crate::NodeUi as *const (), ptr);
+        let fresh = cache.get_or_reify(&codec, 0, &new).unwrap();
+        assert_eq!(fresh.erase().unwrap(), new);
+        assert!(cache.peek(0, &new).is_some());
+
+        let mut unknown = new;
+        unknown.tag = "NotInTheManifest".to_string();
+        assert!(cache.get_or_reify(&codec, 0, &unknown).is_err());
+        assert!(cache.is_empty());
     }
 
     // A take after a put with an equal witness returns the same instance.
