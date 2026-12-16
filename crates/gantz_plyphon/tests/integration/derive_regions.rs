@@ -458,6 +458,22 @@ fn fm_across_a_bus_boundary() {
 }
 
 #[test]
+fn pure_bus_cycle_has_no_endpoints() {
+    let mut g = Graph::default();
+    let a = g.add_node(N::Bus(Bus::default()));
+    let b = g.add_node(N::Bus(Bus::default()));
+    let out = g.add_node(N::Out(Out::default()));
+    for (src, dst) in [(a, b), (b, a), (b, out)] {
+        g.add_edge(src, dst, Edge::new(0.into(), 0.into()));
+    }
+
+    let regions = derive_synthdefs(&g, 1, "head").unwrap();
+    assert_eq!(regions.len(), 1);
+    assert!(regions[0].bus_writes.is_empty());
+    assert!(regions[0].bus_reads.is_empty());
+}
+
+#[test]
 fn bus_cycle_is_rejected() {
     // Two regions read each other's buses, so no writer-before-reader order
     // exists and derivation reports the cycle. The `instance` module doc

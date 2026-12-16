@@ -545,6 +545,36 @@ fn bus_params_are_unlagged_and_named_by_key() {
 }
 
 #[test]
+fn pure_bus_cycle_leaves_an_instance_inlet_unconnected() {
+    let map = HashMap::from([(ca(1), lag_child())]);
+    let mut g = Graph::default();
+    let a = g.add_node(N::Bus(Bus::default()));
+    let b = g.add_node(N::Bus(Bus::default()));
+    let inst = g.add_node(N::Ref(ca(1), 1, 1));
+    let out = g.add_node(N::Out(Out::default()));
+    for (src, dst) in [(a, b), (b, a), (a, inst), (inst, out)] {
+        g.add_edge(src, dst, Edge::new(0.into(), 0.into()));
+    }
+
+    let (template, _) = derive(&g, &map).unwrap();
+    let inst = instances(&template)[0];
+    assert!(inst.inlet_keys[0].is_empty());
+    assert!(inst.variant.inlets[0].is_empty());
+}
+
+#[test]
+fn instance_feeding_its_own_inlet_is_a_bus_cycle() {
+    let map = HashMap::from([(ca(1), lag_child())]);
+    let mut g = Graph::default();
+    let inst = g.add_node(N::Ref(ca(1), 1, 1));
+    let out = g.add_node(N::Out(Out::default()));
+    g.add_edge(inst, inst, Edge::new(0.into(), 0.into()));
+    g.add_edge(inst, out, Edge::new(0.into(), 0.into()));
+
+    assert!(matches!(derive(&g, &map), Err(DeriveError::BusCycle)));
+}
+
+#[test]
 fn instance_ref_cycle_errors() {
     // A instances B and B instances A. No finite template exists.
     let mut a = Graph::<N>::default();
