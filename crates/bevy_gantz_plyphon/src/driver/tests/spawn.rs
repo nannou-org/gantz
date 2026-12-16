@@ -311,7 +311,7 @@ fn playbuf_sounds_through_out() {
     // The asset has one refcount, held by this synth.
     let key = BufferKey::Asset(addr);
     assert_eq!(state.held.get(&key).map(|h| h.refcount), Some(1));
-    assert_eq!(synth.buffers, vec![key]);
+    assert_eq!(synth.resources.buffers, vec![key]);
 
     let mut out = vec![0.0f32; 48_000 / 2];
     for block in out.chunks_mut(64) {
@@ -688,4 +688,102 @@ fn asset_swap_changes_the_wiring() {
     assert_ne!(wiring_hash(&a), wiring_hash(&b));
     let again = playbuf_part(ca::blob_addr(b"asset a"));
     assert_eq!(wiring_hash(&a), wiring_hash(&again));
+}
+
+#[test]
+fn failed_compile_releases_the_def_scope_and_buffer() {
+    let (assets, addr) = one_asset();
+    let mut part = playbuf_part(addr);
+    part.monitors.push(ScopeOutBinding {
+        node_path: vec![3],
+        size: 64,
+        channels: 1,
+        scope_unit: 0,
+        bufnum_param: 0,
+    });
+    std::sync::Arc::make_mut(&mut part.def).units[0].name = "UnknownUnit".into();
+    let name = part.def.name.clone();
+    let (mut controller, _nrt, _world) = test_engine();
+    let mut state = HeadSynths {
+        bufnum_alloc: BufnumAlloc::new(3),
+        ..Default::default()
+    };
+
+    let result = spawn_part(
+        &mut controller,
+        &mut state,
+        &assets,
+        entities(1)[0],
+        part,
+        0,
+        48_000.0,
+        None,
+        false,
+        None,
+    );
+    assert!(matches!(result, Err(SpawnError::Permanent)));
+    assert!(controller.synthdef(&name).is_none());
+    assert!(state.shared_defs.is_empty());
+    assert!(state.held.is_empty());
+    assert_eq!(
+        state.bufnum_alloc.alloc(),
+        None,
+        "both slots are quarantined"
+    );
+    state
+        .bufnum_alloc
+        .sweep(Instant::now() + Duration::from_secs(1));
+    assert!(state.bufnum_alloc.alloc().is_some());
+    assert!(state.bufnum_alloc.alloc().is_some());
+}
+
+#[test]
+fn buffer_retry_releases_only_the_new_reference() {
+    let (assets, addr) = one_asset();
+    let mut part = playbuf_part(addr);
+    part.buffers.push(gantz_plyphon::BufferBinding {
+        node_path: vec![3],
+        source: BufferSource::Scratch {
+            frames: 64,
+            wavetable: false,
+        },
+        channels: 1,
+        bufnum_param: 0,
+    });
+    let (mut controller, _nrt, _world) = plyphon::engine(plyphon::Options {
+        command_capacity: 1,
+        ..Default::default()
+    });
+    let mut state = HeadSynths::default();
+    let key = BufferKey::Asset(addr);
+    // The first user of this asset fills the command ring. The second user
+    // shares the asset but cannot install its scratch buffer.
+    let mut refs = Vec::new();
+    assert!(matches!(
+        resolve_buffer(
+            &mut controller,
+            &mut state,
+            &assets,
+            &mut refs,
+            key.clone(),
+            48_000.0
+        ),
+        Resolved::Bound(_)
+    ));
+    let result = spawn_part(
+        &mut controller,
+        &mut state,
+        &assets,
+        entities(1)[0],
+        part,
+        0,
+        48_000.0,
+        None,
+        false,
+        None,
+    );
+    assert!(matches!(result, Err(SpawnError::Transient)));
+    assert_eq!(state.held.len(), 1);
+    assert_eq!(state.held[&key].refcount, 1);
+    assert!(state.shared_defs.is_empty());
 }

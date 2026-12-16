@@ -13,8 +13,8 @@ use gantz_core::node::graph::Graph;
 use gantz_core::steel::steel_vm::engine::Engine;
 use gantz_plyphon::{
     AddAction, Backend, BufferSource, BusKey, DefCache, DeriveStatus, Embedded, FadeSink, GainRef,
-    ROOT_GROUP_ID, ResolvedPart, ToNodeDsp, derive_template, describe_parts, flatten_from_registry,
-    flatten_instance_children, instantiate,
+    ParamBinding, ROOT_GROUP_ID, ResolvedPart, ScopeOutBinding, ToNodeDsp, derive_template,
+    describe_parts, flatten_from_registry, flatten_instance_children, instantiate,
 };
 use plyphon::{Controller, Nrt, StreamConsumer};
 use std::collections::{HashMap, HashSet};
@@ -121,10 +121,18 @@ struct FadingSynth {
     node_id: i32,
     /// When the fade has died away and the synth and scopes can be freed.
     deadline: Instant,
-    /// The synth's cued scope streams, closed and freed only at `deadline`.
+    resources: PartResources,
+}
+
+/// The slots a part holds from the first spawn command through the end of its fade.
+#[derive(Default)]
+struct PartResources {
+    /// One slot per `~scopeout`. The cued scope stream whose samples the driver
+    /// drains into the node's ring state each frame.
     scopes: Vec<ScopeSlot>,
-    /// The buffers this synth still holds a refcount on. They are released
-    /// at `deadline`, so each buffer stays installed through the crossfade.
+    /// The distinct buffers this synth uses, with one refcount on each. They
+    /// are released when the synth is freed, so a crossfade respawn keeps
+    /// each buffer and its contents.
     buffers: Vec<BufferKey>,
 }
 
@@ -187,16 +195,10 @@ struct PartSynth {
     /// One slot per control param, binding a dsp node's state value to its synth
     /// param index, with the last value pushed via `set_control`.
     params: Vec<ParamSlot>,
-    /// One slot per `~scopeout`. The cued scope stream whose samples the driver
-    /// drains into the node's ring state each frame.
-    scopes: Vec<ScopeSlot>,
+    resources: PartResources,
     /// The def's driver-owned fade gains, one per sink. Used to fade the synth
     /// in on spawn and out across a crossfaded replacement.
     gains: Vec<GainRef>,
-    /// The distinct buffers this synth uses, with one refcount on each. They
-    /// are released when the synth is freed, so a crossfade respawn keeps
-    /// each buffer and its contents.
-    buffers: Vec<BufferKey>,
 }
 
 /// Binds one synth control param to a dsp node's VM state value.
@@ -420,7 +422,7 @@ pub(super) fn drive_synths(
             // list-of-rings its control `expr` surfaces on a trigger push.
             // `push_ring` deinterleaves and keeps the last `size` frames per
             // channel.
-            for scope in &mut synth.scopes {
+            for scope in &mut synth.resources.scopes {
                 let mut samples = Vec::new();
                 while let Some(chunk) = scope.consumer.pop_filled() {
                     samples.extend_from_slice(chunk.filled_samples());
@@ -467,9 +469,7 @@ pub(super) fn drive_synths(
     for e in stale {
         if let Some(head) = state.heads.remove(&e) {
             for synth in head.parts {
-                let def_name = synth.def_name.clone();
                 fade_out(&mut dsp.controller, state, e, synth);
-                release_def(&mut dsp.controller, &mut state.shared_defs, &def_name);
             }
         }
         state.bus_alloc.release_head(e, Instant::now());
@@ -479,13 +479,7 @@ pub(super) fn drive_synths(
     // and return quarantined bus runs whose grace has passed.
     for f in expire_fades(&mut state.fading, Instant::now()) {
         let _ = Embedded::new(&mut dsp.controller).free_node(f.node_id);
-        free_scopes(
-            &mut dsp.controller,
-            &mut state.bufnum_alloc,
-            f.scopes,
-            Instant::now(),
-        );
-        free_buffers(&mut dsp.controller, state, &f.buffers, Instant::now());
+        free_resources(&mut dsp.controller, state, f.resources, Instant::now());
     }
     state.bus_alloc.sweep(Instant::now());
     state.bufnum_alloc.sweep(Instant::now());
@@ -541,8 +535,7 @@ fn drop_failed_synths(
             continue;
         };
         release_def(controller, &mut state.shared_defs, &part.def_name);
-        free_scopes(controller, &mut state.bufnum_alloc, part.scopes, now);
-        free_buffers(controller, state, &part.buffers, now);
+        free_resources(controller, state, part.resources, now);
         if !failed_heads.contains(&entity) {
             failed_heads.push(entity);
         }
@@ -682,9 +675,7 @@ where
         Err(gantz_plyphon::DeriveError::NoSink) => {
             if let Some(head) = state.heads.remove(&entity) {
                 for synth in head.parts {
-                    let def_name = synth.def_name.clone();
                     fade_out(controller, state, entity, synth);
-                    release_def(controller, &mut state.shared_defs, &def_name);
                 }
             }
             state.bus_alloc.release_head(entity, now);
@@ -778,7 +769,11 @@ where
                     // Refresh each tap's ring `size` in case a size edit
                     // changed it.
                     for m in &r.monitors {
-                        if let Some(slot) = p.scopes.iter_mut().find(|s| s.node_path == m.node_path)
+                        if let Some(slot) = p
+                            .resources
+                            .scopes
+                            .iter_mut()
+                            .find(|s| s.node_path == m.node_path)
                         {
                             slot.size = m.size;
                             // A width change always changes the `ScopeOut` unit's
@@ -799,9 +794,7 @@ where
     }
     // Parts that disappeared entirely fade out and free their defs.
     for old in prev {
-        let def_name = old.def_name.clone();
         fade_out(controller, state, entity, old);
-        release_def(controller, &mut state.shared_defs, &def_name);
     }
 
     // Each spawn's node-tree anchor is the first kept synth later in topo
@@ -836,18 +829,8 @@ where
                     vm.as_deref_mut(),
                 ) {
                     Ok(synth) => {
-                        // The replacement is live. Fade the old out, so the
-                        // gain overlap is the crossfade, and release its def
-                        // refcount. If the new synth shares the name via a
-                        // stable key, `spawn_part` bumped the refcount, so this
-                        // just drops the old's reference and the def stays
-                        // installed for the new synth. If the name differs,
-                        // the old def frees now. The old synth keeps its own
-                        // `Arc` while it fades out.
                         if let Some(old) = old {
-                            let old_def_name = old.def_name.clone();
                             fade_out(controller, state, entity, old);
-                            release_def(controller, &mut state.shared_defs, &old_def_name);
                         }
                         parts.push(synth);
                     }
@@ -938,31 +921,13 @@ fn spawn_part(
     sample_rate: f64,
     anchor: Option<i32>,
     muted: bool,
-    mut vm: Option<&mut Engine>,
+    vm: Option<&mut Engine>,
 ) -> Result<PartSynth, SpawnError> {
     let now = Instant::now();
-    let ResolvedPart {
-        key,
-        sig,
-        def,
-        params,
-        monitors,
-        gains,
-        buffers,
-        bus_writes,
-        bus_reads,
-        shapes: _,
-    } = part;
-
-    // Allocate buses and cue scope streams up front so their indices are known
-    // for the spawn's controls below. No def mutation is needed.
-    // The bus indices and bufnums are no-lag control params, set live per
-    // block. Whichever side of a bus spawns first allocates. The counterpart,
-    // spawned later in topo order or kept from a previous sync, looks the run
-    // up by the same key.
-    let mut controls: Vec<(usize, f32)> = Vec::new();
-    for binding in bus_writes.iter().chain(&bus_reads) {
-        let bus_key = (entity, binding.key.clone());
+    let mut controls = Vec::new();
+    // Runs belong to the head. A sibling or a retry can reuse them even if this spawn fails.
+    for binding in part.bus_writes.into_iter().chain(part.bus_reads) {
+        let bus_key = (entity, binding.key);
         let Some(run) = state.bus_alloc.get_or_alloc(bus_key, binding.channels, now) else {
             log::error!("bevy_gantz_plyphon: private audio buses exhausted; part not spawned");
             return Err(SpawnError::Permanent);
@@ -970,97 +935,143 @@ fn spawn_part(
         controls.push((binding.param, run.start as f32));
     }
 
-    // A monitor that gets no index keeps its bufnum param at 0, the empty
-    // slot, so its `ScopeOut` writes nowhere.
-    let mut scopes = Vec::new();
-    for m in &monitors {
-        let Some(index) = state.bufnum_alloc.alloc() else {
-            continue;
-        };
-        let channels = m.channels.max(1);
-        match controller.cue_scope(index, channels, sample_rate, CHUNK_FRAMES, NUM_CHUNKS) {
-            Ok(consumer) => {
-                controls.push((m.bufnum_param, index as f32));
-                scopes.push(ScopeSlot {
-                    node_path: m.node_path.clone(),
-                    size: m.size,
-                    channels,
-                    index,
-                    consumer,
-                })
-            }
-            Err(e) => {
-                log::error!("bevy_gantz_plyphon: cue_scope failed: {e:?}");
-                state.bufnum_alloc.free(index, now);
-            }
-        }
-    }
-
-    // Install each buffer and set the bufnum param of its source. The install
-    // is sent before the spawn, so unit init already sees the buffer. A buffer
-    // that cannot be installed gets `-1`, so the node plays silence.
-    let mut part_buffers: Vec<BufferKey> = Vec::new();
-    for binding in &buffers {
-        let key = match &binding.source {
-            BufferSource::Asset(asset) => BufferKey::Asset(*asset),
-            BufferSource::Scratch { frames, wavetable } => BufferKey::Scratch {
-                head: entity,
-                path: binding.node_path.clone(),
-                frames: *frames,
-                channels: binding.channels,
-                wavetable: *wavetable,
-            },
-        };
-        let value = match resolve_buffer(
+    let mut resources = PartResources::default();
+    for monitor in part.monitors {
+        let param = monitor.bufnum_param;
+        if let Some(scope) = cue_scope(
             controller,
-            state,
-            assets,
-            &mut part_buffers,
-            key,
+            &mut state.bufnum_alloc,
+            monitor,
             sample_rate,
+            now,
         ) {
-            Resolved::Bound(bufnum) => bufnum as f32,
-            Resolved::Missing => -1.0,
-            Resolved::Retry => {
-                free_scopes(controller, &mut state.bufnum_alloc, scopes, now);
-                free_buffers(controller, state, &part_buffers, now);
-                return Err(SpawnError::Transient);
-            }
-        };
-        controls.push((binding.bufnum_param, value));
-    }
-
-    let def_name = def.name.clone();
-    let mut backend = Embedded::new(controller);
-    // Install the def unless one with the same name and structural sig is
-    // already installed. A structural edit to a stable-key region changes the
-    // def while keeping the name, so the sig differs and the def re-installs.
-    // The old compiled def retires. Running synths keep their own `Arc`.
-    let sig_matches = state
-        .shared_defs
-        .get(&def_name)
-        .is_some_and(|&(_, s)| s == sig);
-    if !sig_matches {
-        if let Err(e) = backend.install_synthdef((*def).clone()) {
-            log::error!("bevy_gantz_plyphon: synthdef install failed: {e:?}");
-            drop(backend);
-            free_scopes(controller, &mut state.bufnum_alloc, scopes, now);
-            free_buffers(controller, state, &part_buffers, now);
-            return Err(SpawnError::Permanent);
+            controls.push((param, scope.index as f32));
+            resources.scopes.push(scope);
         }
     }
-    state
-        .shared_defs
-        .entry(def_name.clone())
-        .and_modify(|(rc, s)| {
-            *rc += 1;
-            *s = sig;
-        })
-        .or_insert((1, sig));
-    let (target, action) = match anchor {
-        Some(node) => (node, AddAction::Before),
-        None => (ROOT_GROUP_ID, AddAction::Tail),
+
+    let start = || {
+        for binding in part.buffers {
+            let key = match binding.source {
+                BufferSource::Asset(asset) => BufferKey::Asset(asset),
+                BufferSource::Scratch { frames, wavetable } => BufferKey::Scratch {
+                    head: entity,
+                    path: binding.node_path,
+                    frames,
+                    channels: binding.channels,
+                    wavetable,
+                },
+            };
+            let value = match resolve_buffer(
+                controller,
+                state,
+                assets,
+                &mut resources.buffers,
+                key,
+                sample_rate,
+            ) {
+                Resolved::Bound(bufnum) => bufnum as f32,
+                Resolved::Missing => -1.0,
+                Resolved::Retry => return Err(SpawnError::Transient),
+            };
+            controls.push((binding.bufnum_param, value));
+        }
+        acquire_def(controller, &mut state.shared_defs, &part.def, part.sig)?;
+        let params = initial_params(part.params, &part.gains, muted, vm, &mut controls);
+        let node_id = state.node_ids.alloc();
+        let (target, action) = match anchor {
+            Some(node) => (node, AddAction::Before),
+            None => (ROOT_GROUP_ID, AddAction::Tail),
+        };
+        if let Err(e) =
+            Embedded::new(controller).spawn(node_id, &part.def.name, target, action, &controls)
+        {
+            log::error!("bevy_gantz_plyphon: synth spawn failed: {e:?}");
+            release_def(controller, &mut state.shared_defs, &part.def.name);
+            return Err(match e {
+                gantz_plyphon::BackendError::QueueFull => SpawnError::Transient,
+                _ => SpawnError::Permanent,
+            });
+        }
+        Ok((node_id, params))
     };
+    match start() {
+        Ok((node_id, params)) => Ok(PartSynth {
+            key: part.key,
+            def_name: part.def.name.clone(),
+            node_id,
+            sig: part.sig,
+            wiring,
+            params,
+            resources,
+            gains: part.gains,
+        }),
+        Err(error) => {
+            free_resources(controller, state, resources, now);
+            Err(error)
+        }
+    }
+}
+
+/// A monitor without a slot keeps its bufnum at zero and writes nowhere.
+fn cue_scope(
+    controller: &mut Controller,
+    alloc: &mut BufnumAlloc,
+    monitor: ScopeOutBinding,
+    sample_rate: f64,
+    now: Instant,
+) -> Option<ScopeSlot> {
+    let index = alloc.alloc()?;
+    let channels = monitor.channels.max(1);
+    match controller.cue_scope(index, channels, sample_rate, CHUNK_FRAMES, NUM_CHUNKS) {
+        Ok(consumer) => Some(ScopeSlot {
+            node_path: monitor.node_path,
+            size: monitor.size,
+            channels,
+            index,
+            consumer,
+        }),
+        Err(e) => {
+            log::error!("bevy_gantz_plyphon: cue_scope failed: {e:?}");
+            alloc.free(index, now);
+            None
+        }
+    }
+}
+
+/// A structural edit can change the def under a stable name. Running synths
+/// keep their compiled copy while new spawns use the replacement.
+fn acquire_def(
+    controller: &mut Controller,
+    shared_defs: &mut HashMap<String, (usize, u64)>,
+    def: &plyphon::synthdef::SynthDef,
+    sig: u64,
+) -> Result<(), SpawnError> {
+    let existing = shared_defs.get_mut(&def.name);
+    if existing.as_ref().is_none_or(|entry| entry.1 != sig) {
+        Embedded::new(controller)
+            .install_synthdef(def.clone())
+            .map_err(|e| {
+                log::error!("bevy_gantz_plyphon: synthdef install failed: {e:?}");
+                SpawnError::Permanent
+            })?;
+    }
+    if let Some((count, installed)) = existing {
+        *count += 1;
+        *installed = sig;
+    } else {
+        shared_defs.insert(def.name.clone(), (1, sig));
+    }
+    Ok(())
+}
+
+fn initial_params(
+    params: Vec<ParamBinding>,
+    gains: &[GainRef],
+    muted: bool,
+    mut vm: Option<&mut Engine>,
+    controls: &mut Vec<(usize, f32)>,
+) -> Vec<ParamSlot> {
     // The bound params at their current node state values.
     let params: Vec<ParamSlot> = params
         .into_iter()
@@ -1082,38 +1093,13 @@ fn spawn_part(
         .collect();
     // The unbound fade params at unity. The fade lines ramp the synth in from
     // its first block.
-    for g in &gains {
+    for g in gains {
         let held_muted = muted && g.sink == FadeSink::Output;
         if !held_muted && !params.iter().any(|p| p.index == g.index) {
             controls.push((g.index, 1.0));
         }
     }
-    let node_id = state.node_ids.alloc();
-    match backend.spawn(node_id, &def_name, target, action, &controls) {
-        Ok(()) => Ok(PartSynth {
-            key,
-            def_name,
-            node_id,
-            sig,
-            wiring,
-            params,
-            scopes,
-            gains,
-            buffers: part_buffers,
-        }),
-        Err(e) => {
-            log::error!("bevy_gantz_plyphon: synth spawn failed: {e:?}");
-            let spawn_err = match e {
-                gantz_plyphon::BackendError::QueueFull => SpawnError::Transient,
-                _ => SpawnError::Permanent,
-            };
-            drop(backend);
-            release_def(controller, &mut state.shared_defs, &def_name);
-            free_scopes(controller, &mut state.bufnum_alloc, scopes, now);
-            free_buffers(controller, state, &part_buffers, now);
-            Err(spawn_err)
-        }
-    }
+    params
 }
 
 /// Begin fading `synth` out. Ramp every gain to zero, each through its own lag,
@@ -1122,51 +1108,44 @@ fn spawn_part(
 /// monitor-only one, has no audible output to de-click and is freed
 /// immediately.
 fn fade_out(controller: &mut Controller, state: &mut HeadSynths, entity: Entity, synth: PartSynth) {
+    let now = Instant::now();
     if synth.gains.is_empty() {
         let _ = Embedded::new(controller).free_node(synth.node_id);
-        free_scopes(
-            controller,
-            &mut state.bufnum_alloc,
-            synth.scopes,
-            Instant::now(),
-        );
-        // No fade to ride through. Release the buffer refcounts now.
-        free_buffers(controller, state, &synth.buffers, Instant::now());
-        return;
-    }
-    let mut backend = Embedded::new(controller);
-    let mut max_lag = 0.0f32;
-    for g in &synth.gains {
-        max_lag = max_lag.max(g.lag);
-        if let Err(e) = backend.set_control(synth.node_id, g.index, 0.0) {
-            log::error!("bevy_gantz_plyphon: fade-out set_control failed: {e:?}");
+        free_resources(controller, state, synth.resources, now);
+    } else {
+        let mut backend = Embedded::new(controller);
+        let mut max_lag = 0.0f32;
+        for g in &synth.gains {
+            max_lag = max_lag.max(g.lag);
+            if let Err(e) = backend.set_control(synth.node_id, g.index, 0.0) {
+                log::error!("bevy_gantz_plyphon: fade-out set_control failed: {e:?}");
+            }
         }
+        // The buffers ride into the fading entry. Their refcounts drop only at
+        // the deadline, keeping the buffer resident through the crossfade so a
+        // respawn on the same asset never reloads.
+        state.fading.push(FadingSynth {
+            entity,
+            node_id: synth.node_id,
+            deadline: now + FADE_GRACE.max(Duration::from_secs_f32(max_lag)),
+            resources: synth.resources,
+        });
     }
-    // The buffers ride into the fading entry. Their refcounts drop only at
-    // the deadline, keeping the buffer resident through the crossfade so a
-    // respawn on the same asset never reloads.
-    state.fading.push(FadingSynth {
-        entity,
-        node_id: synth.node_id,
-        deadline: Instant::now() + FADE_GRACE.max(Duration::from_secs_f32(max_lag)),
-        scopes: synth.scopes,
-        buffers: synth.buffers,
-    });
+    // A fading synth holds its own compiled def until the node is freed.
+    release_def(controller, &mut state.shared_defs, &synth.def_name);
 }
 
-/// Close each scope stream's cued recording slot and return its index to the
-/// allocator, quarantined until `now + BUFFER_GRACE`. The `StreamConsumer`s
-/// drop with the vec.
-fn free_scopes(
+fn free_resources(
     controller: &mut Controller,
-    bufnum_alloc: &mut BufnumAlloc,
-    scopes: Vec<ScopeSlot>,
+    state: &mut HeadSynths,
+    resources: PartResources,
     now: Instant,
 ) {
-    for scope in scopes {
+    for scope in resources.scopes {
         let _ = controller.close_recording(scope.index);
-        bufnum_alloc.free(scope.index, now);
+        state.bufnum_alloc.free(scope.index, now);
     }
+    free_buffers(controller, state, &resources.buffers, now);
 }
 
 /// Install the buffer at `key` if needed, take a refcount for the spawning
@@ -1326,12 +1305,14 @@ fn release_def(
     shared_defs: &mut HashMap<String, (usize, u64)>,
     def_name: &str,
 ) {
-    let entry = shared_defs.entry(def_name.to_string()).or_insert((0, 0));
-    entry.0 = entry.0.saturating_sub(1);
-    if entry.0 == 0 {
-        shared_defs.remove(def_name);
-        let _ = Embedded::new(controller).free_synthdef(def_name);
+    if let Some((count, _)) = shared_defs.get_mut(def_name) {
+        *count = count.saturating_sub(1);
+        if *count > 0 {
+            return;
+        }
     }
+    shared_defs.remove(def_name);
+    let _ = Embedded::new(controller).free_synthdef(def_name);
 }
 
 /// Whether the `~buffer` at `path` in `vm` holds a new table. Clears the flag

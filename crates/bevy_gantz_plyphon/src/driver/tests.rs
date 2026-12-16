@@ -12,8 +12,7 @@ fn fade(entity: Entity, deadline: Instant) -> FadingSynth {
         entity,
         node_id: 0,
         deadline,
-        scopes: Vec::new(),
-        buffers: Vec::new(),
+        resources: PartResources::default(),
     }
 }
 
