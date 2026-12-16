@@ -235,20 +235,39 @@ pub(crate) fn dispatch_eval_entry(
     cmds.trigger(CaptureEval { head, entrypoint });
 }
 
-/// Drop retries and per-path state on explicit leave. A temporary loss of
-/// peers keeps the session and its ordering information intact.
+/// Drop retries and outbound actions on leave. An open VM keeps its state
+/// and needs its write stamps to reject delayed batches on rejoin.
 pub(crate) fn forget_session_actions(
     trigger: On<LeaveSessionEvent>,
+    open: Query<&head::HeadRef, With<head::OpenHead>>,
     mut inbox: ResMut<ActionInbox>,
     mut outbox: ResMut<ActionOutbox>,
 ) {
     let id = trigger.event().session;
     inbox.queue.retain(|action| action.session != id);
-    inbox.last_applied.retain(|(s, ..), _| *s != id);
+    inbox.last_applied.retain(|(s, name, _), _| {
+        *s != id
+            || open
+                .iter()
+                .any(|hr| matches!(&hr.0, ca::Head::Branch(n) if n == name))
+    });
     outbox.pending.retain(|(s, ..), _| *s != id);
     outbox.last_sent.retain(|(s, ..), _| *s != id);
     outbox.evals.retain(|(s, ..)| *s != id);
     outbox.seq.remove(&id);
+}
+
+/// Release write stamps kept across leave when the head closes.
+pub(crate) fn forget_closed_head_actions(
+    trigger: On<head::ClosedEvent>,
+    sessions: Res<CollabSessions>,
+    mut inbox: ResMut<ActionInbox>,
+) {
+    if let ca::Head::Branch(name) = &trigger.event().head {
+        inbox
+            .last_applied
+            .retain(|(s, n, _), _| n != name || sessions.sessions.contains_key(s));
+    }
 }
 
 // Capture observers
@@ -855,11 +874,10 @@ mod tests {
         assert!(encode_action(action(vec![large])).len() > proto::MAX_ACTION_DATA);
     }
 
-    #[test]
-    fn reordered_batches_replay_each_accepted_step_before_its_eval() {
-        #[derive(Default, Resource)]
-        struct Observed(Vec<isize>);
+    #[derive(Default, Resource)]
+    struct Observed(Vec<isize>);
 
+    fn replay_world() -> (World, Entity, SessionId, ca::Name) {
         let (mut world, head, session, name) = capture_world();
         world.entity_mut(head).insert(head::OpenHead);
         world.init_resource::<Registry>();
@@ -883,11 +901,21 @@ mod tests {
         let mut vms = head::HeadVms::default();
         vms.0.insert(head, vm);
         world.insert_non_send(vms);
+        (world, head, session, name)
+    }
 
+    fn replay_graph() -> ca::DataGraph {
         let mut graph = ca::DataGraph::default();
         graph.add_node(ca::NodeData::new("Num", Datum::Null));
-        let addr = ca::graph_addr(&graph);
-        let batch = |timestamp, peer, values: &[i64]| InboundAction {
+        graph
+    }
+
+    fn batches(
+        session: SessionId,
+        addr: ca::GraphAddr,
+    ) -> impl Fn(u64, u8, &[i64]) -> InboundAction {
+        let ep = push_entrypoint(&[0]);
+        move |timestamp, peer, values: &[i64]| InboundAction {
             timestamp,
             origin: PeerId([peer; 32]),
             graph: addr,
@@ -897,7 +925,64 @@ mod tests {
                 eval: single_push_source(&ep),
             }),
             ..inbound(session)
-        };
+        }
+    }
+
+    #[test]
+    fn rejoining_an_open_head_rejects_delayed_writes_and_their_fused_evals() {
+        let (mut world, head, session, name) = replay_world();
+        world.init_resource::<CollabSessions>();
+        world.init_resource::<CollabRuntime>();
+        world.add_observer(crate::on_leave_session);
+        world.add_observer(forget_session_actions);
+        world.add_observer(forget_closed_head_actions);
+        let graph = replay_graph();
+        let addr = ca::graph_addr(&graph);
+        world.resource_mut::<Registry>().commit_graph_to_name(
+            Duration::ZERO,
+            addr,
+            || graph,
+            &name,
+        );
+        let batch = batches(session, addr);
+        world
+            .resource_mut::<ActionInbox>()
+            .receive(batch(42, 1, &[2]));
+        world.run_system_once(apply_remote_actions).unwrap();
+
+        world.trigger(LeaveSessionEvent { session });
+        world.flush();
+        assert!(world.get::<SessionRef>(head).is_none());
+        world.entity_mut(head).insert(SessionRef(session));
+        let mut inbox = world.resource_mut::<ActionInbox>();
+        inbox.receive(batch(41, 1, &[1]));
+        inbox.receive(batch(42, 1, &[2]));
+        world.run_system_once(apply_remote_actions).unwrap();
+        let vm = &world.non_send::<head::HeadVms>()[&head];
+        assert_eq!(node::state::extract::<isize>(vm, &[0]).unwrap(), Some(2));
+        assert_eq!(world.resource::<Observed>().0, [2]);
+
+        world
+            .resource_mut::<ActionInbox>()
+            .receive(batch(43, 1, &[3]));
+        world.run_system_once(apply_remote_actions).unwrap();
+        assert_eq!(world.resource::<Observed>().0, [2, 3]);
+
+        world.trigger(LeaveSessionEvent { session });
+        world.despawn(head);
+        world.trigger(head::ClosedEvent {
+            entity: head,
+            head: ca::Head::Branch(name),
+        });
+        assert!(world.resource::<ActionInbox>().last_applied.is_empty());
+    }
+
+    #[test]
+    fn reordered_batches_replay_each_accepted_step_before_its_eval() {
+        let (mut world, _, session, name) = replay_world();
+        let graph = replay_graph();
+        let addr = ca::graph_addr(&graph);
+        let batch = batches(session, addr);
         let mut inbox = world.resource_mut::<ActionInbox>();
         inbox.receive(batch(42, 1, &[1, 2]));
         inbox.receive(batch(41, 2, &[3]));
