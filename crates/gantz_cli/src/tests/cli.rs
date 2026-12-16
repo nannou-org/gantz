@@ -1,9 +1,17 @@
 use super::conf;
+use crate::cmd::fmt::is_address_mode;
 use crate::headless::{self, Source};
-use crate::{Emit, check, compile, fmt, is_address_mode, list, run_graph};
+use crate::{Command, Emit, check, compile, fmt, list, run_graph};
+use clap::Parser;
 use gantz_edit::base::BASE_TIMESTAMP;
 use std::borrow::Cow;
 use std::ops::Range;
+
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
 
 /// A root graph with a push entrypoint, so its module has definitions.
 const ROOT: &str = "\
@@ -34,6 +42,39 @@ fn with_base(extra: Vec<Source>) -> (Vec<Source>, Range<usize>) {
     sources.extend(extra);
     let end = sources.len();
     (sources, start..end)
+}
+
+#[test]
+fn file_commands_accept_shared_and_command_specific_options() {
+    for (name, options) in [
+        ("fmt", &["--check"][..]),
+        ("check", &[]),
+        ("compile", &["--emit", "source-map"]),
+        ("run", &["--live", "--for", "1"]),
+    ] {
+        let args = ["gantz", name, "--no-base", "--dep", "dep.gantz", "g.gantz"];
+        let cli = Cli::try_parse_from(args.into_iter().chain(options.iter().copied())).unwrap();
+        assert!(matches!(
+            (name, cli.command),
+            ("fmt", Command::Fmt(_))
+                | ("check", Command::Check(_))
+                | ("compile", Command::Compile(_))
+                | ("run", Command::Run(_))
+        ));
+    }
+}
+
+#[cfg(feature = "collab")]
+#[test]
+fn vault_serve_parses_the_default_port() {
+    let cli = Cli::try_parse_from(["gantz", "vault", "serve"]).unwrap();
+    let Command::Vault(crate::VaultArgs {
+        command: crate::VaultCommand::Serve(args),
+    }) = cli.command
+    else {
+        panic!("expected vault serve");
+    };
+    assert_eq!(args.port, crate::vault::DEFAULT_PORT);
 }
 
 #[test]

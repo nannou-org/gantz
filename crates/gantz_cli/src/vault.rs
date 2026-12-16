@@ -29,8 +29,10 @@
 //! refuses to replace an identity or config it cannot read. Either would
 //! cut off the paired devices. Update gantz to open such a vault.
 
-use crate::{Conf, DirArgs, RevokeArgs, ServeArgs, VaultArgs, VaultCommand};
+use crate::Conf;
+use crate::collab::{Shutdown, data_dir, now, stop_on_interrupt};
 use bevy_pkv::PkvStore;
+use clap::{Args, Subcommand};
 use gantz_ca as ca;
 use gantz_collab::{
     Command, Event, Handle, Identity, Infra, Outdated, PROTO_MAX, PROTO_MIN, PairingSecret, PeerId,
@@ -45,8 +47,65 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
 use tracing::{info, warn};
+
+#[derive(Args)]
+pub struct VaultArgs {
+    #[command(subcommand)]
+    pub command: VaultCommand,
+}
+
+#[derive(Subcommand)]
+pub enum VaultCommand {
+    /// Serve the vault until interrupted.
+    ///
+    /// `gantz vault ticket` prints the ticket that links a device. A device
+    /// pairs on its first link, then links again on every start. The vault
+    /// keeps every graph with its whole history, and writes each change to
+    /// disk before the device hears it was accepted.
+    ///
+    /// Press Ctrl-C to close all connections. Press it again to exit immediately.
+    Serve(ServeArgs),
+    /// Print the ticket that links a device, from the running vault.
+    ///
+    /// Only the user that runs the vault can ask for it. The vault logs that
+    /// it issued a ticket, but never the ticket itself.
+    Ticket(DirArgs),
+    /// List the paired devices.
+    Devices(DirArgs),
+    /// Unpair a device and rotate the pairing secret, so the old ticket no
+    /// longer pairs. Takes effect when the vault next starts.
+    Revoke(RevokeArgs),
+}
+
+#[derive(Args)]
+pub struct DirArgs {
+    /// The vault directory. Defaults to `vault` under the app data directory.
+    /// Only `serve` creates it.
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct ServeArgs {
+    #[command(flatten)]
+    pub dir: DirArgs,
+    /// A self-hosted relay URL instead of the default infrastructure.
+    #[arg(long, value_name = "URL")]
+    pub relay: Option<String>,
+    /// The UDP port to bind. A fixed port keeps old tickets valid across
+    /// restarts.
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    pub port: u16,
+}
+
+#[derive(Args)]
+pub struct RevokeArgs {
+    /// The device's id, as `gantz vault devices` prints it.
+    pub peer: PeerId,
+    #[command(flatten)]
+    pub dir: DirArgs,
+}
 
 /// The vault's persisted configuration.
 #[derive(Deserialize, Serialize)]
@@ -215,17 +274,7 @@ impl Vault {
     /// devices see at once that the vault is offline. A second interrupt
     /// exits without waiting for that.
     pub fn serve(mut self) -> Result<(), String> {
-        let interrupted = Arc::new(AtomicBool::new(false));
-        let on_interrupt = Arc::clone(&interrupted);
-        let cmds = self.handle.cmds.clone();
-        ctrlc::set_handler(move || {
-            if on_interrupt.swap(true, Ordering::Relaxed) {
-                std::process::exit(130);
-            }
-            info!("stopping. Interrupt again to exit at once");
-            cmds.close();
-        })
-        .map_err(|e| format!("cannot handle interrupts: {e}"))?;
+        let interrupted = stop_on_interrupt(Shutdown::WakeReceiver(&self.handle))?;
         while let Ok(event) = self.handle.events.recv_blocking() {
             self.handle(event)?;
         }
@@ -323,7 +372,7 @@ impl Vault {
 
     /// Record that `peer` linked or probed, running `app` on `proto`.
     fn seen(&mut self, peer: PeerId, app: String, proto: u32) -> Result<(), String> {
-        let seen = unix_now();
+        let seen = now().as_secs();
         let paired = self.config.devices.get(&peer).map_or(seen, |d| d.paired);
         let device = Device {
             app,
@@ -488,7 +537,7 @@ fn devices(args: DirArgs, conf: &Conf) -> Result<(), String> {
     if config.devices.is_empty() {
         println!("No paired devices.");
     }
-    let now = unix_now();
+    let now = now().as_secs();
     for (peer, device) in &config.devices {
         let app = match device.app.as_str() {
             "" => "an unknown app",
@@ -529,8 +578,7 @@ fn revoke(args: RevokeArgs, conf: &Conf) -> Result<(), String> {
 fn vault_dir(args: &DirArgs, conf: &Conf) -> Result<PathBuf, String> {
     match &args.dir {
         Some(dir) => Ok(dir.clone()),
-        None => directories::ProjectDirs::from("", conf.org, conf.app)
-            .map(|dirs| dirs.data_dir().join("vault"))
+        None => data_dir(conf, "vault")
             .ok_or_else(|| "no data directory for this user, so pass --dir".to_string()),
     }
 }
@@ -573,14 +621,6 @@ fn ago(now: u64, then: u64) -> String {
     };
     let plural = if n == 1 { "" } else { "s" };
     format!("{n} {unit}{plural} ago")
-}
-
-/// Seconds since the Unix epoch.
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 /// Ask the vault serving `dir` for its link ticket.
