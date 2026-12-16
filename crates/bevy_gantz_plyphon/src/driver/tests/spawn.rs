@@ -321,11 +321,11 @@ fn playbuf_sounds_through_out() {
     assert!(rms > 0.05, "playbuf -> out must sound: rms={rms}");
 
     let now = Instant::now();
-    fade_out(&mut controller, &mut state, entity, synth, now);
+    fade_out(&mut controller, &mut state, entity, synth);
     assert!(state.shared_defs.is_empty());
     sweep(&mut controller, &mut state, now);
     assert_eq!(state.held.len(), 1, "keep the asset through the fade");
-    sweep(&mut controller, &mut state, now + FADE_GRACE);
+    sweep(&mut controller, &mut state, Instant::now() + FADE_GRACE);
     assert!(state.held.is_empty());
 }
 

@@ -326,7 +326,6 @@ pub(super) fn drive_synths(
         );
     }
 
-    let now = Instant::now();
     let closed: Vec<_> = state
         .heads
         .keys()
@@ -334,9 +333,9 @@ pub(super) fn drive_synths(
         .filter(|&e| !heads.contains(e))
         .collect();
     for entity in closed {
-        retire_head(&mut dsp.controller, state, entity, now);
+        retire_head(&mut dsp.controller, state, entity);
     }
-    sweep(&mut dsp.controller, state, now);
+    sweep(&mut dsp.controller, state, Instant::now());
 }
 
 fn process_engine_events(dsp: &mut DspEngine, state: &mut HeadSynths, cmds: &mut Commands) {
@@ -472,13 +471,13 @@ fn sync_scopes(scopes: &mut [ScopeSlot], vm: &mut Engine, samples: &mut Vec<f32>
     }
 }
 
-fn retire_head(controller: &mut Controller, state: &mut HeadSynths, entity: Entity, now: Instant) {
+fn retire_head(controller: &mut Controller, state: &mut HeadSynths, entity: Entity) {
     if let Some(head) = state.heads.remove(&entity) {
         for synth in head.parts {
-            fade_out(controller, state, entity, synth, now);
+            fade_out(controller, state, entity, synth);
         }
     }
-    state.bus_alloc.release_head(entity, now);
+    state.bus_alloc.release_head(entity, Instant::now());
 }
 
 fn sweep(controller: &mut Controller, state: &mut HeadSynths, now: Instant) {
@@ -679,7 +678,7 @@ where
         // No dsp sink to root any synthdef at. Fade every region out. Freeing
         // the defs now is safe, since a fading synth holds its own compiled copy.
         Err(gantz_plyphon::DeriveError::NoSink) => {
-            retire_head(controller, state, entity, Instant::now());
+            retire_head(controller, state, entity);
             // An empty entry parks the head at this graph address so sinkless
             // graphs do not re-derive every frame.
             state.heads.insert(
@@ -738,7 +737,7 @@ where
     let plans = plan_parts(derived, &mut prev);
     // Parts that disappeared entirely fade out and free their defs.
     for old in prev {
-        fade_out(controller, state, entity, old, Instant::now());
+        fade_out(controller, state, entity, old);
     }
 
     let mut parts: Vec<PartSynth> = Vec::with_capacity(plans.len());
@@ -766,7 +765,7 @@ where
                 ) {
                     Ok(synth) => {
                         if let Some(old) = old {
-                            fade_out(controller, state, entity, old, Instant::now());
+                            fade_out(controller, state, entity, old);
                         }
                         parts.push(synth);
                     }
@@ -1111,16 +1110,10 @@ fn initial_params(
 /// the slowest ramp has died away. A synth with no gains, for example a
 /// monitor-only one, has no audible output to de-click and is freed
 /// immediately.
-fn fade_out(
-    controller: &mut Controller,
-    state: &mut HeadSynths,
-    entity: Entity,
-    synth: PartSynth,
-    now: Instant,
-) {
+fn fade_out(controller: &mut Controller, state: &mut HeadSynths, entity: Entity, synth: PartSynth) {
     if synth.gains.is_empty() {
         let _ = Embedded::new(controller).free_node(synth.node_id);
-        free_resources(controller, state, synth.resources, now);
+        free_resources(controller, state, synth.resources, Instant::now());
     } else {
         let mut backend = Embedded::new(controller);
         let mut max_lag = 0.0f32;
@@ -1136,7 +1129,7 @@ fn fade_out(
         state.fading.push(FadingSynth {
             entity,
             node_id: synth.node_id,
-            deadline: now + FADE_GRACE.max(Duration::from_secs_f32(max_lag)),
+            deadline: Instant::now() + FADE_GRACE.max(Duration::from_secs_f32(max_lag)),
             resources: synth.resources,
         });
     }
