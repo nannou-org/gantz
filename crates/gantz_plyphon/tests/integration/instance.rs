@@ -795,6 +795,35 @@ fn instance_outlet_and_plain_node_sum_at_a_parent_input() {
 }
 
 #[test]
+fn independent_consumers_demand_writes_in_consumer_order() {
+    let mut g = Graph::default();
+    g.add_node(N::Inlet);
+    let first = g.add_node(N::Out(Out::default()));
+    let second = g.add_node(N::Out(Out::default()));
+    let sine = g.add_node(sinosc());
+    // Create and connect the second bus first. Only consumer node order
+    // should affect the writer def and its region key.
+    let b = g.add_node(N::Bus(Bus::default()));
+    let a = g.add_node(N::Bus(Bus::default()));
+    for (bus, reader) in [(b, second), (a, first)] {
+        g.add_edge(sine, bus, Edge::new(0.into(), 0.into()));
+        g.add_edge(bus, reader, Edge::new(0.into(), 0.into()));
+    }
+    let expected = [BusKey::Bus(vec![a.index()]), BusKey::Bus(vec![b.index()])];
+    for _ in 0..8 {
+        let (template, _) = derive(&g, &HashMap::new()).unwrap();
+        let rs = regions(&template);
+        let [writer, left, right] = rs.as_slice() else {
+            panic!("expected one writer and two readers")
+        };
+        let keys: Vec<_> = writer.bus_writes.iter().map(|w| w.key.clone()).collect();
+        assert_eq!(keys, expected);
+        assert_eq!(left.bus_reads[0].key, expected[0]);
+        assert_eq!(right.bus_reads[0].key, expected[1]);
+    }
+}
+
+#[test]
 fn bus_chains_around_an_instance_preserve_each_exported_summand() {
     // Export the input both unchanged and through a lag. A boundary on an
     // interface wire must pass through the existing bus without a relay.
