@@ -141,22 +141,29 @@ impl TryFrom<UnitNodeWire> for UnitNode {
 }
 
 impl UnitNode {
-    /// The node for a row of [`crate::UNITS`], at its defaults.
-    /// Only the unit name is stored on the wire. Deserialization looks up
-    /// the row by that name.
+    /// Look up the default node by `desc.unit`, just as on deserialization.
+    /// All other fields come from [`crate::UNITS`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `desc.unit` is unknown. Use [`Self::from_unit`] for a fallible lookup.
     pub fn from_desc(desc: &'static UnitDesc) -> Self {
+        Self::from_unit(desc.unit).unwrap_or_else(|| panic!("unknown plyphon unit `{}`", desc.unit))
+    }
+
+    /// Look up the default node by plyphon unit name. Return `None` for unknown units.
+    pub fn from_unit(unit: &str) -> Option<Self> {
+        unit_desc(unit).map(Self::from_table_row)
+    }
+
+    /// Build a default node from a row taken directly from [`crate::UNITS`].
+    pub(crate) fn from_table_row(desc: &'static UnitDesc) -> Self {
         UnitNode {
             desc,
             rate: None,
             lags: BTreeMap::new(),
             init: BTreeMap::new(),
         }
-    }
-
-    /// The node wrapping the plyphon unit of the given name, if the
-    /// descriptor table covers it.
-    pub fn from_unit(unit: &str) -> Option<Self> {
-        unit_desc(unit).map(Self::from_desc)
     }
 
     /// The plyphon unit name this node wraps, for example `"LPF"`.
@@ -639,12 +646,16 @@ mod tests {
     use gantz_core::datum::{Datum, from_datum, to_datum};
 
     #[test]
-    fn from_desc_keeps_the_given_row_and_the_wire_stores_only_its_name() {
-        static ROW: UnitDesc = crate::UNITS[0];
-        let node = UnitNode::from_desc(&ROW);
-        assert!(std::ptr::eq(node.desc(), &ROW));
+    fn from_desc_uses_the_canonical_row_before_and_after_serialization() {
+        static ALT: UnitDesc = UnitDesc {
+            inputs: &[],
+            ..crate::UNITS[0]
+        };
+        let node = UnitNode::from_desc(&ALT);
+        assert!(std::ptr::eq(node.desc(), &crate::UNITS[0]));
+        assert_eq!(node.n_dsp_inputs(), crate::UNITS[0].n_sockets());
         let wire = to_datum(&node).unwrap();
-        assert_eq!(wire, unit_datum(ROW.unit, None));
+        assert_eq!(wire, unit_datum(ALT.unit, None));
         let back: UnitNode = from_datum(wire).unwrap();
         assert!(std::ptr::eq(back.desc(), &crate::UNITS[0]));
         assert_eq!(node, back);
@@ -677,6 +688,16 @@ mod tests {
         let at = vec!["b".to_string(), crate::param::VALUE.to_string()];
         assert_eq!(value.at, Some(ui::At(at)));
         assert_eq!(lag.on, Some(ui::Edit(format!("{LAG}b"))));
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown plyphon unit `NoSuchUnit`")]
+    fn from_desc_rejects_unknown_units() {
+        static UNKNOWN: UnitDesc = UnitDesc {
+            unit: "NoSuchUnit",
+            ..crate::UNITS[0]
+        };
+        UnitNode::from_desc(&UNKNOWN);
     }
 
     #[test]
