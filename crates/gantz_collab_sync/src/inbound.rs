@@ -295,54 +295,18 @@ fn apply_join_snapshot(
     heads: Vec<(ca::Name, ca::CommitAddr)>,
     objects: Objects,
 ) {
+    let decoded = decode(objects);
+    if let Some(error) = decoded.errors.first() {
+        log::error!("join: rejected snapshot: {error}");
+        return;
+    }
     let mut staged = ca::sync::Staged::new();
-    let mut sections = Vec::new();
-    for object in objects.objects {
-        match object {
-            Object::Commit(addr, wire) => {
-                staged.insert_commit_grandfathered(addr, wire.into());
-            }
-            Object::Graph(addr, blob) => {
-                let graph = match proto::decode_graph(&blob) {
-                    Ok(graph) => graph,
-                    Err(e) => {
-                        log::error!("join: undecodable graph in snapshot: {e}");
-                        return;
-                    }
-                };
-                if let Err(e) = staged.insert_graph(addr, graph) {
-                    log::error!("join: snapshot graph failed verification: {e}");
-                    return;
-                }
-            }
-            Object::Blob {
-                section,
-                liveness,
-                addr,
-                bytes,
-            } => {
-                if let Err(e) = staged.insert_blob(section, liveness, addr, bytes) {
-                    log::error!("join: snapshot blob failed verification: {e}");
-                    return;
-                }
-            }
-            Object::Section {
-                id,
-                policy,
-                liveness,
-                key,
-                value,
-            } => match proto::decode_value(&value) {
-                Ok(value) => sections.push(SectionEntry {
-                    id,
-                    policy,
-                    liveness,
-                    key,
-                    value,
-                }),
-                Err(e) => log::warn!("join: undecodable section entry in snapshot: {e}"),
-            },
-        }
+    for (addr, commit) in decoded.commits {
+        staged.insert_commit_grandfathered(addr, commit);
+    }
+    if let Err(e) = stage_graphs_and_blobs(&mut staged, decoded.graphs, decoded.blobs) {
+        log::error!("join: snapshot failed verification: {e}");
+        return;
     }
     let applied = match staged.apply(cx.registry) {
         Ok(applied) => applied,
@@ -361,7 +325,7 @@ fn apply_join_snapshot(
     // Adopt the host's node layouts before opening the head, so the shared
     // graph opens with its nodes where the host placed them.
     let camera = local_camera(cx, state);
-    apply_sections(cx.registry, sections, camera);
+    apply_sections(cx.registry, decoded.sections, camera);
 
     let resolutions = state.session.resolutions;
     for (name, tip) in heads {
@@ -582,13 +546,15 @@ fn feed_objects(
     }
 }
 
-/// Fetched objects decoded and split by kind. Graph and blob verification
+type DecodedBlob = (ca::SectionId, ca::BlobLiveness, ca::ContentAddr, ca::Bytes);
+
+/// Received objects decoded and split by kind. Graph and blob verification
 /// happens when they are staged.
 #[derive(Default)]
 pub(crate) struct Decoded {
     pub commits: Vec<(ca::CommitAddr, ca::Commit)>,
     pub graphs: Vec<(ca::GraphAddr, ca::DataGraph)>,
-    pub blobs: Vec<(ca::SectionId, ca::BlobLiveness, ca::ContentAddr, ca::Bytes)>,
+    pub blobs: Vec<DecodedBlob>,
     pub sections: Vec<SectionEntry>,
     /// Why each skipped graph could not be decoded.
     pub errors: Vec<String>,
@@ -610,8 +576,8 @@ impl std::fmt::Display for Rejected {
     }
 }
 
-/// Decode fetched objects. Undecodable graphs and section entries are
-/// skipped with a warning. A skipped graph is wanted again.
+/// Skip malformed section entries. Record graph errors so a join can
+/// reject the snapshot and a live fetch can request missing graphs again.
 pub(crate) fn decode(objects: Objects) -> Decoded {
     let mut decoded = Decoded::default();
     for object in objects.objects {
@@ -621,7 +587,7 @@ pub(crate) fn decode(objects: Objects) -> Decoded {
                 Ok(graph) => decoded.graphs.push((addr, graph)),
                 Err(e) => {
                     let error = format!("undecodable graph {addr}: {e}");
-                    log::warn!("fetch: {error}");
+                    log::warn!("collab: {error}");
                     decoded.errors.push(error);
                 }
             },
@@ -647,7 +613,7 @@ pub(crate) fn decode(objects: Objects) -> Decoded {
                     key,
                     value,
                 }),
-                Err(e) => log::warn!("fetch: undecodable section entry: {e}"),
+                Err(e) => log::warn!("collab: undecodable section entry: {e}"),
             },
         }
     }
@@ -666,11 +632,23 @@ pub(crate) fn stage(
             staged.insert_commit(*addr, commit.clone())?;
         }
     }
-    for (addr, graph) in &decoded.graphs {
-        staged.insert_graph(*addr, graph.clone())?;
+    stage_graphs_and_blobs(
+        staged,
+        decoded.graphs.iter().cloned(),
+        decoded.blobs.iter().cloned(),
+    )
+}
+
+fn stage_graphs_and_blobs(
+    staged: &mut ca::sync::Staged,
+    graphs: impl IntoIterator<Item = (ca::GraphAddr, ca::DataGraph)>,
+    blobs: impl IntoIterator<Item = DecodedBlob>,
+) -> Result<(), ca::sync::VerifyError> {
+    for (addr, graph) in graphs {
+        staged.insert_graph(addr, graph)?;
     }
-    for (section, liveness, addr, bytes) in &decoded.blobs {
-        staged.insert_blob(section.clone(), *liveness, *addr, bytes.clone())?;
+    for (section, liveness, addr, bytes) in blobs {
+        staged.insert_blob(section, liveness, addr, bytes)?;
     }
     Ok(())
 }
