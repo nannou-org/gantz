@@ -94,13 +94,7 @@ pub fn share(
     id
 }
 
-/// Parse the ticket and ask the runtime to join. The snapshot lands via
-/// [`crate::poll`].
-///
-/// When the branch is unknown locally, an empty placeholder graph is minted
-/// for it and recorded, so the snapshot adopts over it rather than renaming
-/// it aside. An existing local graph reconciles when the snapshot lands.
-/// Returns the session id and the shared branch.
+/// Parse the ticket and ask the runtime to join. See [`join_ticket`].
 pub fn join(
     sessions: &mut Sessions,
     registry: &mut ca::Registry,
@@ -112,6 +106,22 @@ pub fn join(
         .trim()
         .parse()
         .map_err(|e| JoinError::Ticket(format!("{e}")))?;
+    join_ticket(sessions, registry, handle, ticket, now)
+}
+
+/// Join with a parsed ticket. The snapshot lands via [`crate::poll`].
+///
+/// When the branch is unknown locally, an empty placeholder graph is minted
+/// for it and recorded, so the snapshot adopts over it rather than renaming
+/// it aside. An existing local graph reconciles when the snapshot lands.
+/// Returns the session id and the shared branch.
+pub fn join_ticket(
+    sessions: &mut Sessions,
+    registry: &mut ca::Registry,
+    handle: &Handle,
+    ticket: SessionTicket,
+    now: ca::Timestamp,
+) -> Result<(SessionId, ca::Name), JoinError> {
     if ticket.proto != PROTO_VERSION {
         return Err(JoinError::Proto {
             ticket: ticket.proto,

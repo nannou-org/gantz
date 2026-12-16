@@ -1,10 +1,88 @@
-use crate::join::{Peer, now};
+use crate::JoinArgs;
+use crate::collab::interrupt_handler;
+use crate::join::{Peer, Stop, now};
 use gantz_ca as ca;
 use gantz_collab::{
     Access, Command, Event, GossipMsg, Handle, Identity, Infra, Object, ObjectRef, Role,
-    RuntimeConfig, Session, SessionEntry, SessionId, SessionRegistry, Want, store,
+    RuntimeConfig, Session, SessionEntry, SessionId, SessionRegistry, SessionTicket, Want, store,
 };
 use std::time::{Duration, Instant};
+
+struct Fake {
+    handle: Handle,
+    commands: async_channel::Receiver<Command>,
+    events: async_channel::Sender<Event>,
+}
+
+fn fake_peer() -> (Peer, Fake) {
+    let (cmds, commands) = async_channel::unbounded();
+    let (events, rx) = async_channel::unbounded();
+    let handle = Handle { cmds, events: rx };
+    let ticket = SessionTicket::new(
+        SessionId::generate(),
+        "jam".into(),
+        Access::Public,
+        gantz_collab_sync::session_resolutions(),
+        vec![],
+    );
+    let id = gantz_collab::PeerId([1; 32]);
+    let peer = Peer::join(
+        handle.clone(),
+        id,
+        ticket,
+        Default::default(),
+        &super::conf(),
+    )
+    .unwrap();
+    (
+        peer,
+        Fake {
+            handle,
+            commands,
+            events,
+        },
+    )
+}
+
+#[test]
+fn invalid_ticket_exits_before_creating_files() {
+    let dir = std::env::temp_dir().join(format!("gantz-invalid-{}", SessionId::generate()));
+    let args = JoinArgs {
+        ticket: "not a ticket".into(),
+        identity: Some(dir.join("identity")),
+        dir: Some(dir.clone()),
+        relay: None,
+    };
+    assert_eq!(crate::join::run(args, &super::conf()), 2);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn interrupt_closes_commands_and_drains_events() {
+    let (mut peer, fake) = fake_peer();
+    let (interrupted, interrupt) = interrupt_handler(&fake.handle);
+    assert!(matches!(fake.commands.try_recv(), Ok(Command::Register(_))));
+    assert!(matches!(fake.commands.try_recv(), Ok(Command::Join(t)) if t.name == "jam"));
+    assert!(!fake.commands.is_closed());
+    interrupt();
+    assert!(fake.commands.is_closed());
+    fake.events
+        .try_send(Event::Ready {
+            peer: gantz_collab::PeerId([1; 32]),
+        })
+        .unwrap();
+    drop(fake.events);
+    peer.drive(&interrupted).unwrap();
+    assert!(fake.handle.events.is_empty());
+}
+
+#[test]
+fn losing_the_runtime_without_an_interrupt_is_an_error() {
+    let (mut peer, fake) = fake_peer();
+    let (interrupted, _interrupt) = interrupt_handler(&fake.handle);
+    drop(fake.events);
+    assert!(matches!(peer.drive(&interrupted), Err(Stop::RuntimeGone)));
+}
 
 /// Wait for an event matching `pred` on a raw runtime.
 fn wait_for<T>(handle: &Handle, mut pred: impl FnMut(Event) -> Option<T>) -> T {
@@ -114,8 +192,18 @@ fn round_trip(infra: Infra) {
     });
 
     // The peer joins and mirrors `jam` to disk.
-    let mut peer = Peer::new(Identity::generate(), infra, dir.clone(), &conf);
-    peer.join(&ticket, now()).unwrap();
+    let identity = Identity::generate();
+    let peer_id = identity.peer_id();
+    let handle = gantz_collab::spawn(
+        identity,
+        RuntimeConfig {
+            infra,
+            app: conf.build.to_string(),
+            ..Default::default()
+        },
+    );
+    let mut peer =
+        Peer::join(handle, peer_id, ticket.parse().unwrap(), dir.clone(), &conf).unwrap();
     let path = dir.join("jam.gantz");
     step_until(&mut peer, || path.exists());
     let mirrored = std::fs::read_to_string(&path).unwrap();
@@ -147,7 +235,7 @@ fn round_trip(infra: Infra) {
     host.cmds
         .send_blocking(Command::Fetch {
             session: session_id,
-            from: peer.peer_id(),
+            from: peer_id,
             want: Want {
                 refs: vec![ObjectRef::Commit(new_tip)],
             },

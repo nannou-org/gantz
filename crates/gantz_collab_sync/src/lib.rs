@@ -26,7 +26,9 @@
 //! the vault. Everything else here is bookkeeping around them.
 
 pub use inbound::{Effect, OpenHeads, handle_event, poll};
-pub use lifecycle::{JoinError, infra, join, leave, resync_headless, session_resolutions, share};
+pub use lifecycle::{
+    JoinError, infra, join, join_ticket, leave, resync_headless, session_resolutions, share,
+};
 pub use outbound::{announce, serve_scope};
 pub use state::{PeerPointer, PendingTip, SessionState, Sessions};
 pub use vault::{PushOutcome, Synced, VaultLink, VaultStatus, serve_push};

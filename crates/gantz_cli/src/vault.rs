@@ -215,17 +215,7 @@ impl Vault {
     /// devices see at once that the vault is offline. A second interrupt
     /// exits without waiting for that.
     pub fn serve(mut self) -> Result<(), String> {
-        let interrupted = Arc::new(AtomicBool::new(false));
-        let on_interrupt = Arc::clone(&interrupted);
-        let cmds = self.handle.cmds.clone();
-        ctrlc::set_handler(move || {
-            if on_interrupt.swap(true, Ordering::Relaxed) {
-                std::process::exit(130);
-            }
-            info!("stopping. Interrupt again to exit at once");
-            cmds.close();
-        })
-        .map_err(|e| format!("cannot handle interrupts: {e}"))?;
+        let interrupted = crate::collab::stop_on_interrupt(&self.handle)?;
         while let Ok(event) = self.handle.events.recv_blocking() {
             self.handle(event)?;
         }

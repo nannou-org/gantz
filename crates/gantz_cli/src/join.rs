@@ -8,10 +8,11 @@
 use crate::mirror::Mirror;
 use crate::{Conf, JoinArgs};
 use gantz_ca as ca;
-use gantz_collab::{Handle, Identity, Infra, PeerId, RuntimeConfig};
+use gantz_collab::{Handle, Identity, PeerId, RuntimeConfig, SessionTicket};
 use gantz_collab_sync::{Effect, JoinError, OpenHeads, Sessions};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tracing::{debug, info, warn};
 
@@ -29,7 +30,7 @@ pub struct Peer {
     registry: ca::Registry,
     mirror: Mirror,
     peer: PeerId,
-    branch: Option<ca::Name>,
+    branch: ca::Name,
     /// The snapshot has landed. Files are written only from then on, so the
     /// join placeholder never reaches disk.
     joined: bool,
@@ -62,52 +63,52 @@ impl From<std::io::Error> for Stop {
 }
 
 impl Peer {
-    /// Spawn the runtime and prepare a registry holding the configured base
-    /// sources, as every app has them, so edits can reference base graphs.
-    pub fn new(identity: Identity, infra: Infra, dir: PathBuf, conf: &Conf) -> Self {
-        let peer = identity.peer_id();
-        let config = RuntimeConfig {
-            infra,
-            app: conf.build.to_string(),
-            ..Default::default()
-        };
-        let handle = gantz_collab::spawn(identity, config);
-        let registry = crate::headless::load_sources(
+    /// Seed the registry with the same base graphs as the app before joining.
+    pub fn join(
+        handle: Handle,
+        peer: PeerId,
+        ticket: SessionTicket,
+        dir: PathBuf,
+        conf: &Conf,
+    ) -> Result<Self, JoinError> {
+        let mut registry = crate::headless::load_sources(
             &crate::headless::base_sources(conf),
             &[],
             gantz_edit::base::BASE_TIMESTAMP,
             &conf.codec,
         )
         .registry;
-        Self {
+        let mut sessions = Sessions::default();
+        let (_, branch) =
+            gantz_collab_sync::join_ticket(&mut sessions, &mut registry, &handle, ticket, now())?;
+        Ok(Self {
             handle,
-            sessions: Sessions::default(),
+            sessions,
             registry,
             mirror: Mirror::new(dir, conf.codec.clone()),
             peer,
-            branch: None,
+            branch,
             joined: false,
+        })
+    }
+
+    /// Stop polling files on interrupt and wait for the runtime to disconnect.
+    pub fn drive(&mut self, interrupted: &AtomicBool) -> Result<(), Stop> {
+        let mut next_poll = Instant::now();
+        while !self.handle.events.is_closed() && !interrupted.load(Ordering::Relaxed) {
+            let tick = Instant::now();
+            let poll_files = tick >= next_poll;
+            if poll_files {
+                next_poll = tick + FILE_POLL;
+            }
+            self.step(now(), poll_files)?;
+            std::thread::sleep(TICK);
         }
-    }
-
-    pub fn peer_id(&self) -> PeerId {
-        self.peer
-    }
-
-    /// The shared branch, once joined.
-    pub fn branch(&self) -> Option<&ca::Name> {
-        self.branch.as_ref()
-    }
-
-    pub fn join(&mut self, ticket: &str, now: ca::Timestamp) -> Result<(), JoinError> {
-        let (_, branch) = gantz_collab_sync::join(
-            &mut self.sessions,
-            &mut self.registry,
-            &self.handle,
-            ticket,
-            now,
-        )?;
-        self.branch = Some(branch);
+        if !interrupted.load(Ordering::Relaxed) {
+            return Err(Stop::RuntimeGone);
+        }
+        while self.handle.events.recv_blocking().is_ok() {}
+        info!("stopped");
         Ok(())
     }
 
@@ -115,9 +116,6 @@ impl Peer {
     /// files when `poll_files`, and announce local commits. Progress is
     /// logged at `info`, head moves at `debug`.
     pub fn step(&mut self, now: ca::Timestamp, poll_files: bool) -> Result<(), Stop> {
-        if self.handle.events.is_closed() {
-            return Err(Stop::RuntimeGone);
-        }
         let effects = gantz_collab_sync::poll(
             &mut self.sessions,
             &mut self.registry,
@@ -209,10 +207,7 @@ impl Peer {
 
     /// Rewrite the files of every scoped name that moved.
     fn write(&mut self) -> std::io::Result<()> {
-        let Some(branch) = &self.branch else {
-            return Ok(());
-        };
-        let scope = gantz_edit::resync::session_scope(&self.registry, branch);
+        let scope = gantz_edit::resync::session_scope(&self.registry, &self.branch);
         for path in self.mirror.write_all(&self.registry, &scope)? {
             info!("wrote {}", path.display());
         }
@@ -222,15 +217,14 @@ impl Peer {
 
 /// Run the subcommand until the runtime stops. Returns the exit code.
 pub fn run(args: JoinArgs, conf: &Conf) -> i32 {
-    // Parsed again by the join. Failing here spares spawning a runtime.
-    let ticket = match args.ticket.trim().parse::<gantz_collab::SessionTicket>() {
+    let ticket = match args.ticket.trim().parse::<SessionTicket>() {
         Ok(ticket) => ticket,
         Err(e) => {
             eprintln!("invalid ticket: {e}");
             return 2;
         }
     };
-    let dir = match args.dir.clone().or_else(|| default_dir(conf, &ticket)) {
+    let dir = match args.dir.or_else(|| default_dir(conf, &ticket)) {
         Some(dir) => dir,
         None => {
             eprintln!("no data directory for this user; pass --dir");
@@ -248,43 +242,42 @@ pub fn run(args: JoinArgs, conf: &Conf) -> i32 {
         eprintln!("{}: {e}", dir.display());
         return 1;
     }
-    let infra = gantz_collab_sync::infra(args.relay.as_deref());
-    let mut peer = Peer::new(identity, infra, dir.clone(), conf);
-    info!("peer {}", peer.peer_id());
-    if let Err(e) = peer.join(&args.ticket, now()) {
-        eprintln!("{e}");
-        return 2;
-    }
-    info!(
-        "joining `{}` into {}",
-        peer.branch().expect("joined"),
-        dir.display()
-    );
-    let mut next_poll = Instant::now();
-    loop {
-        let poll_files = Instant::now() >= next_poll;
-        if poll_files {
-            next_poll = Instant::now() + FILE_POLL;
+    let config = RuntimeConfig {
+        infra: gantz_collab_sync::infra(args.relay.as_deref()),
+        app: conf.build.to_string(),
+        ..Default::default()
+    };
+    let id = identity.peer_id();
+    let handle = gantz_collab::spawn(identity, config);
+    let mut peer = match Peer::join(handle, id, ticket, dir.clone(), conf) {
+        Ok(peer) => peer,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
         }
-        match peer.step(now(), poll_files) {
-            Ok(()) => {}
-            Err(e @ Stop::Failed(_)) => {
-                eprintln!("{e}");
-                return 2;
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                return 1;
-            }
+    };
+    let interrupted = match crate::collab::stop_on_interrupt(&peer.handle) {
+        Ok(interrupted) => interrupted,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
         }
-        std::thread::sleep(TICK);
+    };
+    info!("peer {id}");
+    info!("joining `{}` into {}", peer.branch, dir.display());
+    match peer.drive(&interrupted) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            if matches!(e, Stop::Failed(_)) { 2 } else { 1 }
+        }
     }
 }
 
 /// The default working directory for a session: the app data directory,
 /// then `sessions/<name>-<session>`. Joining the same session again lands
 /// in the same directory, and sessions sharing a graph name do not collide.
-fn default_dir(conf: &Conf, ticket: &gantz_collab::SessionTicket) -> Option<PathBuf> {
+fn default_dir(conf: &Conf, ticket: &SessionTicket) -> Option<PathBuf> {
     let dirs = directories::ProjectDirs::from("", conf.org, conf.app)?;
     let session = format!("{}-{}", ticket.name, ticket.session);
     Some(dirs.data_dir().join("sessions").join(session))

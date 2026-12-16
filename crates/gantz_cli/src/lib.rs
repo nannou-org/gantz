@@ -48,6 +48,8 @@ use std::io::IsTerminal;
 use std::ops::Range;
 use std::path::PathBuf;
 
+#[cfg(feature = "collab")]
+mod collab;
 pub mod headless;
 #[cfg(feature = "collab")]
 mod join;
