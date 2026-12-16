@@ -622,6 +622,8 @@ impl<'a> Gantz<'a> {
             corner::release(&mut tree, reserved);
         }
 
+        // The host supplied one VM capture at the start of this pass.
+        let capture_head = focused_head;
         let focused_head = behaviour.cx.focused_head;
         let actions = std::mem::take(&mut behaviour.actions);
         let focus = behaviour.focus;
@@ -677,6 +679,7 @@ impl<'a> Gantz<'a> {
             vm: self
                 .perf_vm
                 .as_deref()
+                .filter(|_| capture_head == focused_head)
                 .map(status::vm_recent)
                 .unwrap_or_default(),
             problems,
@@ -859,7 +862,11 @@ impl<'a> Gantz<'a> {
         // tree. Under `HostNative` the host draws them as OS windows instead.
         if self.pane_window_mode == PaneWindowMode::EguiWindow {
             for pane in &mut windowed {
-                let title = pane_title(&self, &*access, &state.graphs, response.focused_head, pane);
+                let title_head = match pane {
+                    Pane::VmPerf => capture_head,
+                    _ => response.focused_head,
+                };
+                let title = pane_title(&self, &*access, &state.graphs, title_head, pane);
                 let mut open = true;
                 let min = pane_min_size(pane);
                 egui::Window::new(title)
