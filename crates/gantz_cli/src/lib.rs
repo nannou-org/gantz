@@ -136,8 +136,10 @@ pub enum Command {
     /// Each top-level graph in the session becomes a .gantz file named after
     /// it in the directory, holding it and its nested graphs. Saved edits
     /// become commits announced to the session, and remote changes rewrite
-    /// the files. Blocks until interrupted. Nothing keeps running after it
-    /// exits.
+    /// the files.
+    ///
+    /// Press Ctrl-C to disconnect. Press it again to exit immediately.
+    /// A clean shutdown does not guarantee that peers received your last edit.
     #[cfg(feature = "collab")]
     Join(JoinArgs),
     /// Run or manage a vault that syncs all your named graphs between your

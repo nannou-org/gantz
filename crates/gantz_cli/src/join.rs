@@ -112,7 +112,8 @@ impl Peer {
         })
     }
 
-    /// Finish announcing edits from the current tick before disconnecting.
+    /// On interrupt, finish the current tick and wait for the local runtime
+    /// to stop. This does not wait for peers to receive the announcements.
     pub fn drive(&mut self, interrupted: &AtomicBool) -> Result<(), Stop> {
         let mut next_poll = Instant::now();
         while !interrupted.load(Ordering::Relaxed) {

@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
-use tracing::info;
 
 pub(crate) enum Shutdown<'a> {
     /// Let the caller finish sending commands for the current tick.
@@ -29,6 +28,8 @@ pub(crate) fn interrupt_handler(shutdown: Shutdown<'_>) -> (Arc<AtomicBool>, imp
         Shutdown::AfterTick => None,
         Shutdown::WakeReceiver(handle) => Some(handle.cmds.downgrade()),
     };
+    // ctrlc runs callbacks in sequence. Logging to a full pipe here would
+    // block the next interrupt.
     let handler = move || {
         let Some(interrupted) = active.upgrade() else {
             return;
@@ -36,7 +37,6 @@ pub(crate) fn interrupt_handler(shutdown: Shutdown<'_>) -> (Arc<AtomicBool>, imp
         if interrupted.swap(true, Ordering::Relaxed) {
             std::process::exit(130);
         }
-        info!("stopping. Interrupt again to exit at once");
         if let Some(cmds) = wake.as_ref().and_then(|cmds| cmds.upgrade()) {
             cmds.close();
         }

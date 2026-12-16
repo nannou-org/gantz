@@ -63,6 +63,8 @@ pub enum VaultCommand {
     /// pairs on its first link, then links again on every start. The vault
     /// keeps every graph with its whole history, and writes each change to
     /// disk before the device hears it was accepted.
+    ///
+    /// Press Ctrl-C to close all connections. Press it again to exit immediately.
     Serve(ServeArgs),
     /// Print the ticket that links a device, from the running vault.
     ///
