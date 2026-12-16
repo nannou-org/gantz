@@ -96,30 +96,57 @@ impl<'g, N: ToNodeDsp> Regions<'g, N> {
         }
     }
 
-    /// Only expand fan-in when a consumer needs its endpoints. Intermediate
-    /// mixes behind another boundary need no separate expansion in a template.
-    fn bus_sources(&self, bus: NodeIx) -> &[Endpoint] {
-        self.boundaries[&bus]
-            .get_or_init(|| boundary_endpoints(self.graph, &self.srcs, &self.aliases, bus))
-    }
-
-    /// Visit each bus at its first alias in boundary node order.
-    pub fn boundary_endpoints(&self) -> impl Iterator<Item = Endpoint> {
+    /// Visit buses in first-alias order. Once a mix has contributed its
+    /// implicit writes, no later boundary can give them an earlier position.
+    /// Share the walk to avoid expanding every prefix of a chain of mixes.
+    pub fn write_candidates(&self) -> impl Iterator<Item = Endpoint> {
         let mut seen = HashSet::new();
+        let mut expanded = HashSet::new();
         self.graph
             .node_indices()
             .filter_map(|n| self.aliases.get(&n).copied())
             .filter(move |&bus| seen.insert(bus))
-            .flat_map(|bus| self.bus_sources(bus))
-            .copied()
+            .flat_map(move |bus| self.expand(bus, &mut expanded))
     }
 
+    /// Cache full expansions only for buses read by a consumer.
     pub fn endpoints(&self, src: Source) -> impl Iterator<Item = Endpoint> {
-        let ends = self.aliases.get(&src.0).map(|&bus| self.bus_sources(bus));
+        let ends = self.aliases.get(&src.0).map(|&bus| {
+            self.boundaries[&bus].get_or_init(|| self.expand(bus, &mut HashSet::new()))
+        });
         ends.into_iter()
             .flatten()
             .copied()
             .chain(ends.is_none().then_some(Endpoint { bus: None, src }))
+    }
+
+    fn expand(&self, bus: NodeIx, visited: &mut HashSet<NodeIx>) -> Vec<Endpoint> {
+        // A single-source bus can also feed a mix. Its explicit write is
+        // distinct from the implicit write of its source through the mix.
+        if let Some(&[src]) = self.srcs[&bus].first().map(Vec::as_slice)
+            && !self.aliases.contains_key(&src.0)
+        {
+            return vec![Endpoint {
+                bus: Some(bus),
+                src,
+            }];
+        }
+        let mut endpoints = Vec::new();
+        let mut stack = vec![bus];
+        while let Some(n) = stack.pop() {
+            if !visited.insert(n) {
+                continue;
+            }
+            for &src in self.srcs[&n].iter().flatten() {
+                if let Some(&bus) = self.aliases.get(&src.0) {
+                    stack.push(bus);
+                } else {
+                    endpoints.push(Endpoint { bus: None, src });
+                }
+            }
+        }
+        endpoints.sort_by_cached_key(|e| (self.graph[e.src.0].node_path(e.src.0.index()), e.src.1));
+        endpoints
     }
 
     /// Emit sinks first in pull order, then any additional bus sources in
@@ -345,38 +372,6 @@ fn effective_bus(
     bus
 }
 
-fn boundary_endpoints<N: ToNodeDsp>(
-    graph: &Graph<N>,
-    srcs: &Sources,
-    aliases: &HashMap<NodeIx, NodeIx>,
-    b: NodeIx,
-) -> Vec<Endpoint> {
-    if let Some(&[src]) = srcs[&b].first().map(Vec::as_slice)
-        && !aliases.contains_key(&src.0)
-    {
-        return vec![Endpoint { bus: Some(b), src }];
-    }
-    // Fan-in anywhere in the chain removes the explicit bus identity. A pure
-    // boundary cycle has no endpoints and contributes no summands.
-    let mut endpoints = Vec::new();
-    let mut visited = HashSet::new();
-    let mut stack = vec![b];
-    while let Some(n) = stack.pop() {
-        if !visited.insert(n) {
-            continue;
-        }
-        for &src in srcs[&n].iter().flatten() {
-            if let Some(&bus) = aliases.get(&src.0) {
-                stack.push(bus);
-            } else {
-                endpoints.push(Endpoint { bus: None, src });
-            }
-        }
-    }
-    endpoints.sort_by_cached_key(|e| (graph[e.src.0].node_path(e.src.0.index()), e.src.1));
-    endpoints
-}
-
 /// Pull in the writers needed by the roots. Kahn's algorithm always takes
 /// the lowest ready part, including when a newly ready reader sorts first.
 pub(crate) fn part_order<P: Copy + Hash + Ord>(
@@ -416,4 +411,42 @@ pub(crate) fn part_order<P: Copy + Hash + Ord>(
         return Err(DeriveError::BusCycle);
     }
     Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use gantz_core::edge::Edge;
+
+    use super::{Graph, NodeIx, Regions, ToNodeDsp};
+    use crate::compile::dsp_sources;
+    use crate::{Bus, Out, UnitNode};
+
+    #[test]
+    fn write_order_visits_each_source_once_along_a_chain_of_mixes() {
+        let sine = UnitNode::from_unit("SinOsc").unwrap();
+        let bus = Bus::default();
+        let out = Out::default();
+        let mut g = Graph::<&dyn ToNodeDsp>::default();
+        let mut mix = g.add_node(&sine);
+        for _ in 0..128 {
+            let next = g.add_node(&bus);
+            let src = g.add_node(&sine);
+            g.add_edge(mix, next, Edge::new(0.into(), 0.into()));
+            g.add_edge(src, next, Edge::new(0.into(), 0.into()));
+            mix = next;
+        }
+        let sink = g.add_node(&out);
+        g.add_edge(mix, sink, Edge::new(0.into(), 0.into()));
+        let boundary = |n: NodeIx| g[n].to_node_dsp().unwrap().is_boundary();
+        let regions = Regions::new(
+            &g,
+            dsp_sources(&g, &[sink]),
+            vec![sink],
+            |n| (!boundary(n)).then_some(0),
+            boundary,
+        );
+
+        assert_eq!(regions.endpoints((mix, 0)).count(), 129);
+        assert_eq!(regions.write_candidates().count(), 129);
+    }
 }

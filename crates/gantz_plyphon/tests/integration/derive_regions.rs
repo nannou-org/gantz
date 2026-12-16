@@ -367,6 +367,51 @@ fn region_order_and_bus_identity_survive_a_marker_cut() {
 }
 
 #[test]
+fn nested_mixes_write_at_the_first_alias_and_read_in_source_order() {
+    let mut g = Graph::default();
+    let first = g.add_node(sinosc());
+    let middle = g.add_node(lag());
+    let last = g.add_node(lag());
+    let alias = g.add_node(N::Bus(Bus::default()));
+    let explicit = g.add_node(N::Bus(Bus::default()));
+    let inner = g.add_node(N::Bus(Bus::default()));
+    let outer = g.add_node(N::Bus(Bus::default()));
+    let out = g.add_node(N::Out(Out::default()));
+    for (src, dst) in [
+        (first, middle),
+        (middle, last),
+        (last, explicit),
+        (explicit, inner),
+        (middle, inner),
+        (inner, alias),
+        (alias, outer),
+        (first, outer),
+        (outer, out),
+        (explicit, out),
+    ] {
+        g.add_edge(src, dst, Edge::new(0.into(), 0.into()));
+    }
+
+    // Only the outer mix has a reader. The earlier alias still fixes the
+    // positions of both inner writes before the explicit bus from `last`.
+    let regions = derive_synthdefs(&g, 1, "head").unwrap();
+    let [writer, reader] = regions.as_slice() else {
+        panic!("expected one writer and one reader")
+    };
+    let paths = |buses: &[gantz_plyphon::BusBinding]| {
+        buses.iter().map(|b| b.node_path[0]).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        paths(&writer.bus_writes),
+        [middle, last, explicit, first].map(|n| n.index())
+    );
+    assert_eq!(
+        paths(&reader.bus_reads),
+        [explicit, first, middle, last].map(|n| n.index())
+    );
+}
+
+#[test]
 fn fm_across_a_bus_boundary() {
     // `~sinosc -> ~bus -> ~sinosc.freq -> ~out`. The modulator crosses the
     // boundary, so the reader region's carrier reads its freq from the bus `In`

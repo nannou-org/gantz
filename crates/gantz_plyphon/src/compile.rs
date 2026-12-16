@@ -409,29 +409,27 @@ where
     );
     let comp = &regions.comp;
     let mut deps: HashMap<usize, HashSet<usize>> = HashMap::new();
-    let mut cross_reads: HashMap<Endpoint, HashSet<usize>> = HashMap::new();
+    // Sources were pulled from the sinks. Every reader is needed and a
+    // shared endpoint only needs one write regardless of its reader count.
+    let mut cross_reads = HashSet::new();
     for (&n, &reader) in comp {
         for &src in regions.srcs[&n].iter().flatten() {
             for endpoint in regions.endpoints(src) {
                 let writer = comp[&endpoint.src.0];
                 if writer != reader {
                     deps.entry(reader).or_default().insert(writer);
-                    cross_reads.entry(endpoint).or_default().insert(reader);
+                    cross_reads.insert(endpoint);
                 }
             }
         }
     }
     let order = part_order(sinks.iter().map(|s| comp[s]).collect(), &deps)?;
-    let needed: HashSet<_> = order.iter().copied().collect();
 
     // The first boundary naming a bus fixes its write position, even when
     // another boundary aliases it or demands the same endpoint.
     let mut writes: HashMap<usize, Vec<_>> = HashMap::new();
-    for endpoint in regions.boundary_endpoints() {
-        if cross_reads
-            .remove(&endpoint)
-            .is_some_and(|readers| !readers.is_disjoint(&needed))
-        {
+    for endpoint in regions.write_candidates() {
+        if cross_reads.remove(&endpoint) {
             writes
                 .entry(comp[&endpoint.src.0])
                 .or_default()
