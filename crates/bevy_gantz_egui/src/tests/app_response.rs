@@ -157,3 +157,74 @@ fn settings_changes_reach_their_resources() {
     dispatch(&mut app, gantz_egui::ValidateChangeTracking(true));
     assert!(app.world().resource::<bevy_gantz::ValidateCommitted>().0);
 }
+
+#[test]
+fn popouts_dispatch_in_order_and_skip_cache_refresh_without_edits() {
+    use crate::RegisterResponseExt;
+    use bevy_ecs::system::RunSystemOnce;
+    use bevy_egui::egui;
+    use gantz_egui::widget::{ExtPane, ExtPaneCtx, Pane};
+
+    struct Probe(&'static str);
+
+    #[derive(Default, Resource)]
+    struct Seen(Vec<(Entity, &'static str)>);
+
+    impl ExtPane for Probe {
+        fn key(&self) -> &str {
+            self.0
+        }
+
+        fn title(&self) -> &str {
+            self.0
+        }
+
+        fn ui(&mut self, _: ExtPaneCtx, _: &mut egui::Ui) -> gantz_egui::Responses {
+            let mut responses = gantz_egui::Responses::default();
+            responses.push(None, self.0);
+            responses
+        }
+    }
+
+    let mut app = app();
+    app.init_resource::<Seen>()
+        .register_head_response::<&'static str>()
+        .add_observer(
+            |event: On<crate::ForHead<&'static str>>, mut seen: ResMut<Seen>| {
+                seen.0.push((event.head, event.data));
+            },
+        );
+    for key in ["left", "right"] {
+        let name = key.parse().unwrap();
+        commit_named(&mut app, &name);
+        let world = app.world_mut();
+        world.trigger(head::OpenEvent(Head::Branch(name)));
+        world.flush();
+        world
+            .resource_mut::<crate::ExtPanes>()
+            .0
+            .push(Box::new(Probe(key)));
+    }
+    super::refresh_app_cache(&mut app);
+    let world = app.world_mut();
+    let focused = world.resource::<head::HeadTabOrder>()[1];
+    world.clear_trackers();
+    world
+        .run_system_once(|mut pass: crate::gui::GuiPass| {
+            let windows = ["left", "right"].map(|key| {
+                let ctx = egui::Context::default();
+                ctx.begin_pass(Default::default());
+                (ctx, Some(Pane::Ext(key.into())))
+            });
+            crate::gui::render_windows(&mut pass, windows.clone());
+            for (ctx, _) in windows {
+                let _ = ctx.end_pass();
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        world.resource::<Seen>().0,
+        [(focused, "left"), (focused, "right")]
+    );
+    assert!(!world.is_resource_changed::<crate::GraphCache>());
+}

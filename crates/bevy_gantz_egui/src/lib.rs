@@ -9,7 +9,6 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_egui::EguiPrimaryContextPass;
 use bevy_gantz::Registry;
-use bevy_gantz::head;
 use gantz_ca as ca;
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
@@ -49,7 +48,6 @@ pub use edit::{
 };
 pub use entities::{NodeKindAppExt, NodeKinds};
 use graphs::{on_new_graph, on_remove_name, on_set_demo, on_set_description, on_set_keep_state};
-pub(crate) use gui::handle_gantz_response;
 pub use gui::{GantzInputs, update};
 pub use history::{on_redo, on_undo};
 use hooks::on_eval_entry_complete;
