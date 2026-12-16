@@ -37,8 +37,8 @@ use crate::view::{
 #[tag("Unit")]
 #[serde(try_from = "UnitNodeWire")]
 pub struct UnitNode {
-    /// The plyphon unit name, the descriptor-table key, for example `"LPF"`.
-    unit: String,
+    #[serde(rename = "unit", serialize_with = "serialize_unit_name")]
+    desc: &'static UnitDesc,
     /// The ugen rate, `ar` or `kr`. `None` means the row's
     /// [`default_rate`](UnitDesc::default_rate). An entry never holds the
     /// default rate. A [`UnitRate::Fixed`] row never has an entry.
@@ -132,7 +132,7 @@ impl TryFrom<UnitNodeWire> for UnitNode {
             })
             .collect();
         Ok(UnitNode {
-            unit,
+            desc,
             rate,
             lags,
             init,
@@ -141,10 +141,12 @@ impl TryFrom<UnitNodeWire> for UnitNode {
 }
 
 impl UnitNode {
-    /// The node for the given descriptor row, at its defaults.
+    /// The node for a row of [`crate::UNITS`], at its defaults.
+    /// Only the unit name is stored on the wire. Deserialization looks up
+    /// the row by that name.
     pub fn from_desc(desc: &'static UnitDesc) -> Self {
         UnitNode {
-            unit: desc.unit.to_string(),
+            desc,
             rate: None,
             lags: BTreeMap::new(),
             init: BTreeMap::new(),
@@ -159,12 +161,12 @@ impl UnitNode {
 
     /// The plyphon unit name this node wraps, for example `"LPF"`.
     pub fn unit(&self) -> &str {
-        &self.unit
+        self.desc.unit
     }
 
     /// The node's descriptor row.
     pub fn desc(&self) -> &'static UnitDesc {
-        unit_desc(&self.unit).expect("a `UnitNode`'s unit is validated at construction")
+        self.desc
     }
 
     /// The ugen rate, `ar` or `kr`, the unit runs at.
@@ -244,7 +246,7 @@ impl PartialEq for UnitNode {
         fn bits(map: &BTreeMap<String, f32>) -> impl Iterator<Item = (&String, u32)> {
             map.iter().map(|(k, v)| (k, v.to_bits()))
         }
-        self.unit == other.unit
+        self.unit() == other.unit()
             && self.rate == other.rate
             && bits(&self.lags).eq(bits(&other.lags))
             && bits(&self.init).eq(bits(&other.init))
@@ -255,7 +257,7 @@ impl Eq for UnitNode {}
 
 impl Hash for UnitNode {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.unit.hash(state);
+        self.unit().hash(state);
         self.rate.hash(state);
         for (name, v) in &self.lags {
             name.hash(state);
@@ -386,6 +388,10 @@ impl gantz_nodedef::NodeDef for UnitNode {
         }
         Some(node)
     }
+}
+
+fn serialize_unit_name<S: serde::Serializer>(desc: &UnitDesc, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(desc.unit)
 }
 
 /// The doc of a socket of a unit's descriptor row.
@@ -631,6 +637,18 @@ impl ToNodeDsp for UnitNode {
 mod tests {
     use super::*;
     use gantz_core::datum::{Datum, from_datum, to_datum};
+
+    #[test]
+    fn from_desc_keeps_the_given_row_and_the_wire_stores_only_its_name() {
+        static ROW: UnitDesc = crate::UNITS[0];
+        let node = UnitNode::from_desc(&ROW);
+        assert!(std::ptr::eq(node.desc(), &ROW));
+        let wire = to_datum(&node).unwrap();
+        assert_eq!(wire, unit_datum(ROW.unit, None));
+        let back: UnitNode = from_datum(wire).unwrap();
+        assert!(std::ptr::eq(back.desc(), &crate::UNITS[0]));
+        assert_eq!(node, back);
+    }
 
     #[test]
     fn serde_round_trips() {
