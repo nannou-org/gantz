@@ -51,6 +51,13 @@ pub(crate) struct RequiredBlobs<'a> {
     pub blobs: &'a mut HashSet<(gantz_ca::SectionId, gantz_ca::ContentAddr)>,
 }
 
+/// Collect both kinds of outgoing reference in one traversal.
+#[derive(Default)]
+pub(crate) struct RequiredRefs {
+    pub addrs: HashSet<gantz_ca::ContentAddr>,
+    pub blobs: HashSet<(gantz_ca::SectionId, gantz_ca::ContentAddr)>,
+}
+
 impl<'env, 'data> Ctx<'env, 'data> {
     /// Create a `Ctx` instance. Exclusively for use by `Visitor`
     /// implementations.
@@ -111,6 +118,13 @@ impl Visitor for RequiredAddrs<'_> {
 
 impl Visitor for RequiredBlobs<'_> {
     fn visit_pre(&mut self, _ctx: Ctx<'_, '_>, node: &dyn Node) {
+        self.blobs.extend(node.required_blobs());
+    }
+}
+
+impl Visitor for RequiredRefs {
+    fn visit_pre(&mut self, _ctx: Ctx<'_, '_>, node: &dyn Node) {
+        self.addrs.extend(node.required_addrs());
         self.blobs.extend(node.required_blobs());
     }
 }

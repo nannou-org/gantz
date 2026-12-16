@@ -8,32 +8,29 @@ use crate::{
     visit,
 };
 use petgraph::visit::{
-    Data, EdgeRef, IntoEdgesDirected, IntoNeighborsDirected, IntoNodeIdentifiers,
-    IntoNodeReferences, NodeIndexable, NodeRef, Topo, Visitable,
+    Data, EdgeRef, IntoEdgesDirected, IntoNeighborsDirected, IntoNodeReferences, NodeIndexable,
+    NodeRef, Topo, Visitable,
 };
 use steel::steel_vm::engine::Engine;
 
-/// All of `g`'s nodes. The topological order where it exists, then any nodes
-/// on a directed cycle appended in index order. [`Topo`] never yields the
-/// cyclic nodes. Acyclic traversal stays identical to a plain `Topo` walk
-/// while cyclic nodes are still produced deterministically.
-pub(crate) fn cycle_tolerant_topo_order<G>(g: G) -> Vec<G::NodeId>
+/// Visit nodes in [`Topo`] order, then nodes on or downstream of cycles in
+/// index order. Indices may be sparse on a filtered graph.
+fn cycle_tolerant_topo_order<G>(g: G) -> Vec<G::NodeRef>
 where
-    G: IntoNodeIdentifiers + IntoNeighborsDirected + NodeIndexable + Visitable,
+    G: IntoNodeReferences + IntoNeighborsDirected + NodeIndexable + Visitable,
 {
-    let mut visited: HashSet<usize> = HashSet::new();
-    let mut order: Vec<G::NodeId> = Vec::new();
+    let mut remaining: HashMap<_, _> = g
+        .node_references()
+        .map(|node| (g.to_index(node.id()), node))
+        .collect();
+    let mut order: Vec<G::NodeRef> = Vec::with_capacity(remaining.len());
     let mut topo = Topo::new(g);
     while let Some(n) = topo.next(g) {
-        visited.insert(g.to_index(n));
-        order.push(n);
+        order.extend(remaining.remove(&g.to_index(n)));
     }
-    let mut leftover: Vec<G::NodeId> = g
-        .node_identifiers()
-        .filter(|&n| !visited.contains(&g.to_index(n)))
-        .collect();
-    leftover.sort_by_key(|&n| g.to_index(n));
-    order.extend(leftover);
+    let topo_len = order.len();
+    order.extend(remaining.into_values());
+    order[topo_len..].sort_unstable_by_key(|node| g.to_index(node.id()));
     order
 }
 
@@ -50,18 +47,14 @@ pub fn visit<'a, G>(
     G::NodeWeight: Node,
 {
     let mut path = path.to_vec();
-    for n in cycle_tolerant_topo_order(g) {
-        let ix = g.to_index(n);
-        path.push(ix);
+    for nref in cycle_tolerant_topo_order(g) {
+        let n = nref.id();
+        path.push(g.to_index(n));
         let inputs: Vec<_> = g
             .edges_directed(n, petgraph::Direction::Incoming)
             .map(|e_ref| (g.to_index(e_ref.source()), e_ref.weight().clone()))
             .collect();
         let ctx = visit::Ctx::new(get_node, &path, &inputs);
-
-        // FIXME: index directly.
-        let nref = g.node_references().find(|nref| nref.id() == n).unwrap();
-
         node::visit(ctx, nref.weight(), visitor);
         path.pop();
     }
@@ -139,12 +132,15 @@ where
     G: Data<EdgeWeight = Edge> + IntoEdgesDirected + IntoNodeReferences + NodeIndexable + Visitable,
     G::NodeWeight: Node,
 {
-    let mut graphs: Vec<gantz_ca::GraphAddr> = required_addrs(get_node, g)
+    let mut refs = visit::RequiredRefs::default();
+    visit(get_node, g, &[], &mut refs);
+    let mut graphs: Vec<_> = refs
+        .addrs
         .into_iter()
         .map(gantz_ca::GraphAddr::from)
         .collect();
     graphs.sort();
-    let mut blobs: Vec<_> = required_blobs(get_node, g).into_iter().collect();
+    let mut blobs: Vec<_> = refs.blobs.into_iter().collect();
     blobs.sort();
     gantz_ca::OutRefs { graphs, blobs }
 }
@@ -204,6 +200,50 @@ pub fn add_subgraph<N: Clone>(
 mod tests {
     use super::*;
     use crate::Edge;
+
+    #[test]
+    fn visit_indexes_sparse_graph_once_and_preserves_topo_then_cycle_order() {
+        use gantz_ca::ContentAddr;
+        use petgraph::visit::{NodeFiltered, Reversed};
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct Trace(Vec<usize>);
+
+        impl visit::TypedVisitor<node::Ref> for Trace {
+            fn visit_pre(&mut self, ctx: visit::Ctx, node: &node::Ref) {
+                let id = ctx.id();
+                assert_eq!(ctx.path(), &[7, id]);
+                assert_eq!(node.content_addr(), ContentAddr([id as u8; 32]));
+                if id == 2 {
+                    assert_eq!(ctx.inputs(), &[(4, Edge::from((1, 0)))]);
+                }
+                self.0.push(id);
+            }
+        }
+
+        let mut g = node::graph::Graph::default();
+        let [hidden, a, sink, b, source] =
+            [0, 1, 2, 3, 4].map(|i| g.add_node(node::Ref::new(ContentAddr([i; 32]))));
+        g.add_edge(a, b, Edge::from((0, 0)));
+        g.add_edge(b, a, Edge::from((0, 0)));
+        g.add_edge(sink, source, Edge::from((1, 0)));
+
+        // The isolated first node is checked once per full or partial scan,
+        // never during an edge lookup. Reversed does not implement DataMap.
+        let scans = Cell::new(0);
+        let filtered = NodeFiltered::from_fn(Reversed(&g), |id| {
+            if id == hidden {
+                scans.set(scans.get() + 1);
+            }
+            id != hidden
+        });
+        let mut trace = Trace::default();
+        visit_typed(&|_| None, &filtered, &[7], &mut trace);
+        assert_eq!(trace.0, [4, 2, 1, 3]);
+        // One pass over node references and one over identifiers for Topo.
+        assert_eq!(scans.get(), 2);
+    }
 
     /// Build a diamond graph with edges A to B, A to C, B to D and C to D.
     fn diamond_graph() -> (node::graph::Graph<&'static str>, [node::graph::NodeIx; 4]) {
