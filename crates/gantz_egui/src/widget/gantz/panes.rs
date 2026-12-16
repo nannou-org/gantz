@@ -697,7 +697,7 @@ fn render_node_view<Access>(
                             return None;
                         };
                         let (inlets, outlets) =
-                            crate::inlet_outlet_ids(env, data.graph, data.instances);
+                            crate::inlet_outlet_ids(env, codec, data.graph, data.instances);
                         let n_id = graph_scene::NodeIndex::new(n_ix);
                         let weight = data.graph.node_weight(n_id)?;
                         // Panes render sequentially, so each take and
@@ -942,7 +942,8 @@ where
                     name: node.name.clone(),
                 })
                 .collect();
-            let (inlets, outlets) = crate::inlet_outlet_ids(env, data.graph, data.instances);
+            let (inlets, outlets) =
+                crate::inlet_outlet_ids(env, env.codec, data.graph, data.instances);
             let mut writes = Vec::new();
             let mut ctx = NodeCtx::new(
                 env,
@@ -1325,7 +1326,7 @@ fn gui_preview_tree(
         instances,
         ..
     } = data;
-    let (inlets, outlets) = crate::inlet_outlet_ids(env, graph, instances);
+    let (inlets, outlets) = crate::inlet_outlet_ids(env, env.codec, graph, instances);
     // The focused head's committed graph address. Resolver hops into
     // instances go through the registry, since instances always resolve
     // committed children.
@@ -1717,7 +1718,7 @@ pub(super) fn node_inspector<'a>(
             .show(ui, |ui| {
                 let graph = &mut *root;
                 let ids: Vec<_> = graph.node_identifiers().collect();
-                let (inlets, outlets) = crate::inlet_outlet_ids(registry, graph, instances);
+                let (inlets, outlets) = crate::inlet_outlet_ids(registry, codec, graph, instances);
                 // The rect of the first selected node, used to scroll to it.
                 let mut selected_rect: Option<egui::Rect> = None;
                 // VM-state writes recorded by each node's `NodeCtx`. They
@@ -1910,7 +1911,7 @@ mod tests {
         let get_node = |ca: &gantz_ca::ContentAddr| env.node(ca);
         let meta = node::MetaCtx::new(&get_node);
         let mut scan = |graph: &gantz_ca::DataGraph| {
-            let ids = crate::inlet_outlet_ids(&env, graph, &mut instances);
+            let ids = crate::inlet_outlet_ids(&env, &codec, graph, &mut instances);
             let inputs = instances
                 .peek(ix.index(), &graph[ix])
                 .map(|inst| inst.node.n_inputs(meta));
@@ -1933,6 +1934,24 @@ mod tests {
         graph.add_node(expr("(+ 1 2)"));
         graph.add_node(expr("(+ 3 4)"));
         graph
+    }
+
+    #[test]
+    fn the_scene_role_scan_respects_the_scene_codec() {
+        let parts = EnvParts::new();
+        let env = parts.env();
+        let scene_codec = NodeCodec::new(Default::default(), []);
+        let mut graph = two_exprs();
+        let mut instances = crate::node::NodeInstances::default();
+        let mut vm = Engine::new_base();
+        let mut view = gantz_edit::SceneView::default();
+        let mut state = graph_scene::GraphSceneState::default();
+        let _ = egui::Context::default().run_ui(Default::default(), |ui| {
+            let scene = GraphScene::new(&env, &scene_codec, &mut graph, &mut instances);
+            let response = scene.show(&mut view, &mut state, &mut vm, ui);
+            assert_eq!(response.nodes.len(), 2);
+        });
+        assert!(instances.is_empty(), "only the environment knows expr");
     }
 
     /// The scene keeps its egui state under the caller's id, whatever the

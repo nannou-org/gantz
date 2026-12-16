@@ -955,6 +955,7 @@ impl<'a> NodeCtx<'a> {
 /// Cache each node for later probes in the same pass. Skip unknown tags.
 pub(crate) fn inlet_outlet_ids(
     env: &Env<'_>,
+    codec: &node::NodeCodec,
     g: &gantz_ca::DataGraph,
     instances: &mut crate::node::NodeInstances,
 ) -> (Vec<node::Id>, Vec<node::Id>) {
@@ -965,7 +966,7 @@ pub(crate) fn inlet_outlet_ids(
     let mut outlets = vec![];
     for n_ref in g.node_references() {
         let ix = n_ref.id().index();
-        let Ok(inst) = instances.get_or_reify(env.codec, ix, n_ref.weight()) else {
+        let Ok(inst) = instances.get_or_reify(codec, ix, n_ref.weight()) else {
             continue;
         };
         match inst.node.role(ctx) {
