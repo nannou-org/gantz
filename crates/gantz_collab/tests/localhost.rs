@@ -257,6 +257,39 @@ fn local(app: &str) -> gantz_collab::RuntimeConfig {
 
 #[test]
 #[ignore = "binds real sockets"]
+fn invalid_peer_fails_the_original_fetch() {
+    let handle = gantz_collab::spawn(Identity::generate(), local("gantz"));
+    let session = SessionId::generate();
+    let from = PeerId([2; 32]);
+    let want = Want {
+        refs: vec![ObjectRef::Graph(
+            gantz_ca::graph_addr(&DataGraph::default()),
+        )],
+    };
+    handle
+        .cmds
+        .send_blocking(Command::Fetch {
+            session,
+            from,
+            want: want.clone(),
+        })
+        .unwrap();
+    let (id, peer, failed, error) = wait_for(&handle, |event| match event {
+        Event::FetchFailed {
+            session,
+            from,
+            want,
+            error,
+        } => Some((session, from, want, error)),
+        Event::Error { message, .. } => panic!("unexpected error: {message}"),
+        _ => None,
+    });
+    assert_eq!((id, peer, failed), (session, from, want));
+    assert!(error.contains("invalid peer key"), "{error}");
+}
+
+#[test]
+#[ignore = "binds real sockets"]
 fn vaults_pair_link_push_fetch_and_notify() {
     use gantz_collab::{
         MetaChange, NameState, PairingSecret, Push, PushReply, VaultEntry, VaultTicket,

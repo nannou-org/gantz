@@ -785,7 +785,19 @@ async fn drive(
                 from,
                 want,
             } => {
-                let addr = dial_addr(&bootstrap, session, from);
+                let addr = match dial_addr(&bootstrap, session, from) {
+                    Ok(addr) => addr,
+                    Err(error) => {
+                        send_evt(Event::FetchFailed {
+                            session,
+                            from,
+                            want,
+                            error,
+                        })
+                        .await;
+                        continue;
+                    }
+                };
                 let endpoint = endpoint.clone();
                 let evt_tx = evt_tx.clone();
                 let conns = conns.clone();
@@ -1045,25 +1057,17 @@ fn dial_addr(
     bootstrap: &HashMap<SessionId, Vec<EndpointAddr>>,
     session: SessionId,
     peer: PeerId,
-) -> EndpointAddr {
-    let id = endpoint_id(peer);
-    bootstrap
+) -> Result<EndpointAddr, String> {
+    let id =
+        EndpointId::from_bytes(&peer.0).map_err(|e| format!("invalid peer key {peer}: {e}"))?;
+    let addr = bootstrap
         .get(&session)
         .into_iter()
         .flatten()
         .find(|addr| addr.id == id)
         .cloned()
-        .unwrap_or_else(|| EndpointAddr::from(id))
-}
-
-/// A [`PeerId`] as iroh's key type.
-fn endpoint_id(peer: PeerId) -> EndpointId {
-    // An invalid key can only come from a corrupted allowlist entry. Fall
-    // back to a valueless dial target that fails to connect.
-    EndpointId::from_bytes(&peer.0).unwrap_or_else(|_| {
-        log::warn!("invalid peer key {peer}");
-        EndpointId::from_bytes(&Identity::generate().peer_id().0).expect("a generated key is valid")
-    })
+        .unwrap_or_else(|| EndpointAddr::from(id));
+    Ok(addr)
 }
 
 /// Subscribe a session's gossip topic, spawning a forwarder that turns topic
@@ -1429,6 +1433,17 @@ mod tests {
     use super::*;
     use crate::vault::PairingSecret;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn fetch_requires_a_valid_peer_key() {
+        let session = SessionId([1; 32]);
+        let invalid = PeerId([2; 32]);
+        let valid = Identity::from_bytes([3; 32]).peer_id();
+        let bootstrap = HashMap::new();
+        assert!(dial_addr(&bootstrap, session, invalid).is_err());
+        let addr = dial_addr(&bootstrap, session, valid).unwrap();
+        assert_eq!(addr.id.as_bytes(), &valid.0);
+    }
 
     /// A server hosting one vault, plus the events it raises.
     fn server(pairing: PairingSecret) -> (SyncServer, ServedVault, async_channel::Receiver<Event>) {

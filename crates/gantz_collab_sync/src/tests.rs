@@ -109,6 +109,16 @@ fn objects(commit: &Commit, graph: &DataGraph) -> Objects {
     }
 }
 
+fn note(tip: ca::CommitAddr, value: Vec<u8>) -> Object {
+    Object::Section {
+        id: "notes".into(),
+        policy: ca::MergePolicy::KeepExisting,
+        liveness: ca::Liveness::WithCommit,
+        key: ca::Key::Commit(tip),
+        value,
+    }
+}
+
 fn ticket(session: SessionId, branch: &str) -> SessionTicket {
     SessionTicket::new(
         session,
@@ -267,6 +277,119 @@ fn joined_snapshot_adopts_over_placeholder_serves_and_opens() {
         "{cmds:?}"
     );
     assert!(!sessions.dirty, "adoptions are not re-announced");
+}
+
+#[test]
+fn invalid_content_rejects_the_entire_snapshot() {
+    let g = graph(&[1]);
+    let commit = Commit::new(Duration::ZERO, None, ca::graph_addr(&g));
+    let tip = ca::commit_addr(&commit);
+    let other = ca::graph_addr(&graph(&[2]));
+    for invalid in [
+        Object::Graph(other, Vec::new()),
+        Object::Graph(other, proto::encode_graph(&g)),
+        Object::Blob {
+            section: "test".into(),
+            liveness: ca::BlobLiveness::Pinned,
+            addr: ca::blob_addr(b"expected"),
+            bytes: b"wrong".to_vec(),
+        },
+    ] {
+        let fake = fake();
+        let mut sessions = Sessions::default();
+        let mut registry = ca::Registry::default();
+        let session = SessionId::generate();
+        guest(&mut sessions, session, "jam");
+        let mut snapshot = objects(&commit, &g);
+        let value = ca::Value::Datum(Datum::Str("valid".into()));
+        snapshot
+            .objects
+            .push(note(tip, proto::encode_value(&value)));
+        snapshot.objects.push(invalid);
+        let effects = fake.deliver(
+            &mut sessions,
+            &mut registry,
+            &OpenHeads::default(),
+            Event::Joined {
+                session,
+                heads: vec![(name("jam"), tip)],
+                objects: snapshot,
+            },
+        );
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(fake.drain().is_empty());
+        assert_eq!(registry.head(&name("jam")), None);
+        assert!(!registry.commits().contains_key(&tip));
+        assert!(registry.graph(&commit.graph).is_none());
+        assert!(registry.section("notes").is_none());
+        assert!(registry.blobs().is_empty());
+    }
+}
+
+#[test]
+fn malformed_graph_stops_join_decoding_but_fetch_keeps_going() {
+    let valid = graph(&[1]);
+    let addr = ca::graph_addr(&valid);
+    let objects = vec![
+        Object::Graph(ca::graph_addr(&graph(&[2])), Vec::new()),
+        Object::Graph(ca::graph_addr(&graph(&[3])), Vec::new()),
+        Object::Graph(addr, proto::encode_graph(&valid)),
+    ];
+    let mut snapshot = objects.iter().cloned();
+    assert!(inbound::decode_join(&mut snapshot).is_err());
+    assert_eq!(snapshot.len(), 2);
+
+    let fetched = inbound::decode(Objects { objects });
+    assert_eq!(fetched.errors.len(), 2);
+    assert_eq!(fetched.graphs.len(), 1);
+    assert_eq!(fetched.graphs[0].0, addr);
+}
+
+#[test]
+fn join_accepts_pruned_commits_and_skips_malformed_metadata() {
+    let fake = fake();
+    let mut sessions = Sessions::default();
+    let mut registry = ca::Registry::default();
+    let session = SessionId::generate();
+    guest(&mut sessions, session, "jam");
+    let g = graph(&[1]);
+    let ga = ca::graph_addr(&g);
+    let parent = ca::commit_addr(&Commit::new(Duration::ZERO, None, ga));
+    let mut commit = Commit::new(Duration::from_secs(1), Some(parent), ga);
+    let tip = ca::commit_addr(&commit);
+    // Pruning detaches the parent but preserves the original address.
+    commit.parent = None;
+    let value = ca::Value::Datum(Datum::Str("valid".into()));
+    let snapshot = Objects {
+        objects: vec![
+            Object::Commit(tip, commit.clone().into()),
+            Object::Graph(ga, proto::encode_graph(&g)),
+            note(tip, Vec::new()),
+            note(tip, proto::encode_value(&value)),
+        ],
+    };
+    let mut live = ca::sync::Staged::new();
+    assert!(matches!(
+        inbound::stage(&registry, &mut live, &inbound::decode(snapshot.clone())),
+        Err(ca::sync::VerifyError::Commit { claimed, .. }) if claimed == tip
+    ));
+    let effects = fake.deliver(
+        &mut sessions,
+        &mut registry,
+        &OpenHeads::default(),
+        Event::Joined {
+            session,
+            heads: vec![(name("jam"), tip)],
+            objects: snapshot,
+        },
+    );
+    assert!(matches!(effects.last(), Some(Effect::Joined { .. })));
+    assert_eq!(registry.head(&name("jam")), Some(tip));
+    assert_eq!(registry.commits().get(&tip), Some(&commit));
+    assert_eq!(
+        registry.section_entry("notes", &ca::Key::Commit(tip)),
+        Some(&value)
+    );
 }
 
 #[test]
