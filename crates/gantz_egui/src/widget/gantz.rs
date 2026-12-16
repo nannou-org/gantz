@@ -617,6 +617,7 @@ impl<'a> Gantz<'a> {
         chrome::set_bounds(ui.ctx(), tree_area, widget_area);
         let grounds = ui.painter().add(egui::Shape::Noop);
         let tree_ui = egui::UiBuilder::new().max_rect(tree_area);
+        panes::graph_shortcuts(&mut behaviour.cx, ui);
         ui.scope_builder(tree_ui, |ui| tree.ui(&mut behaviour, ui));
         if let Some(reserved) = reserved {
             corner::release(&mut tree, reserved);
@@ -983,13 +984,20 @@ impl<'a> Gantz<'a> {
             focused_head,
             response: &mut response,
         };
-        render_pane(&mut cx, ui, pane);
-        if let Pane::Graph(id) = pane
-            && let Some(head) = cx.state.graphs.panes.get(id)
-            && cx.access.heads().get(cx.focused_head) == Some(head)
-        {
+        let shortcuts = match pane {
+            Pane::GraphScene => true,
+            Pane::Graph(id) => cx
+                .state
+                .graphs
+                .panes
+                .get(id)
+                .is_some_and(|head| cx.access.heads().get(cx.focused_head) == Some(head)),
+            _ => false,
+        };
+        if shortcuts {
             panes::graph_shortcuts(&mut cx, ui);
         }
+        render_pane(&mut cx, ui, pane);
         response.focused_head = cx.focused_head;
         response
     }

@@ -342,8 +342,6 @@ where
         }
     }
 
-    graph_shortcuts(cx, ui);
-
     let PaneCtx {
         gantz,
         state,
@@ -1977,19 +1975,20 @@ mod tests {
         let [main, other] = open.heads.clone();
         let id = state.graphs.open_pane(other.clone());
         let modifiers = Modifiers::COMMAND;
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
         for mut pane in [Pane::GraphScene, Pane::Graph(id)] {
             state.open_heads.clear();
             let mut cuts = vec![];
             for key in [Key::A, Key::X] {
                 let input = egui::RawInput {
                     modifiers,
-                    events: vec![egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                    }],
+                    events: vec![press(key)],
                     ..Default::default()
                 };
                 let _ = ctx.run_ui(input, |ui| {
@@ -2011,6 +2010,27 @@ mod tests {
                     .is_empty())
             );
         }
+
+        // Both events can arrive between two frames. The scene reads Delete
+        // while drawing the nodes.
+        state.open_heads.clear();
+        let input = egui::RawInput {
+            modifiers,
+            events: vec![press(Key::A), press(Key::Delete)],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            let names = Default::default();
+            Gantz::new(&env, &names).render_windowed_pane(
+                &mut state,
+                1,
+                &mut open,
+                &mut Pane::Graph(id),
+                ui,
+            );
+        });
+        assert_eq!(open.graphs[1].node_count(), 0);
+        assert_eq!(open.graphs[0].node_count(), 2);
     }
 
     #[test]
