@@ -233,24 +233,8 @@ struct ScopeSlot {
     consumer: StreamConsumer,
 }
 
-/// Keep each open head's synth in sync, `.after(VmSet)` and `.after(EntrypointSet)`.
-/// Three passes per head:
-///
-/// - Structural sync, only when the head's committed graph changed. Re-derive
-///   the synthdef and respawn the synth if its structure changed, else keep it.
-///   A spawned synth starts from its bound params' current values.
-/// - Param sync, every frame. Drain each dsp param's queued `(time, value)`
-///   control updates from VM state and schedule them on the running synth at
-///   `time + sched_lead` via [`Backend::set_control_at`], so automation plays
-///   sample-accurately. A direct inspector edit with no queue is applied
-///   immediately. Either way the synth is not respawned, which preserves
-///   phase. Value and automation edits do not change the graph address.
-/// - Mute sync, every frame. See [`sync_mute`].
-/// - Scope sync, every frame. Drain each `~scopeout`'s scope stream and append
-///   its samples into the node's ring state, capped at the tap's `size`.
-///
-/// Also tears down synths for closed heads, and drops the synths the engine
-/// failed to start so their heads retry. See [`drop_failed_synths`].
+/// Reconcile changed graphs and exchange controls and samples after `VmSet`
+/// and `EntrypointSet`. A missing graph in the cache leaves its synths alone.
 pub(super) fn drive_synths(
     registry: Res<Registry>,
     reified: Res<GraphCache>,
@@ -261,6 +245,7 @@ pub(super) fn drive_synths(
     state: NonSendMut<HeadSynths>,
     mut vms: NonSendMut<HeadVms>,
     heads: Query<(Entity, &HeadRef), With<OpenHead>>,
+    mut scope_samples: Local<Vec<f32>>,
     mut cmds: Commands,
 ) {
     let Some(dsp) = dsp else {
@@ -275,6 +260,86 @@ pub(super) fn drive_synths(
         *enabled_applied = Some(dsp_config.0.enabled);
     }
 
+    process_engine_events(dsp, state, &mut cmds);
+    let lead = dsp_config.0.sched_lead.as_secs_f64();
+    let mut sched_budget = MAX_SCHED_PER_FRAME;
+    let mut sched_dropped = 0;
+
+    for (entity, head_ref) in heads.iter() {
+        let Some(graph_ca) = registry.head_commit(&head_ref.0).map(|c| c.graph) else {
+            continue;
+        };
+        let Some(graph) = reified.get(&graph_ca) else {
+            continue;
+        };
+        let muted = gui_state
+            .0
+            .open_heads
+            .get(&head_ref.0)
+            .is_some_and(|s| s.muted);
+
+        let mut vm = vms.get_mut(&entity);
+        let stale = state
+            .heads
+            .get(&entity)
+            .is_none_or(|h| h.graph != graph_ca || h.retry);
+        if stale {
+            let snapshot = sync_graph(
+                dsp,
+                state,
+                buffer_blobs(&registry),
+                entity,
+                graph_ca,
+                graph,
+                &reified,
+                muted,
+                vm.as_deref_mut(),
+            );
+            cmds.entity(entity).insert(snapshot);
+        }
+
+        let Some(head) = state.heads.get_mut(&entity) else {
+            continue;
+        };
+        sync_mute(&mut dsp.controller, head, muted);
+        let Some(vm) = vm else {
+            continue;
+        };
+        for synth in &mut head.parts {
+            sched_dropped += sync_params(&mut dsp.controller, synth, vm, lead, &mut sched_budget);
+            sync_scopes(&mut synth.resources.scopes, vm, &mut scope_samples);
+        }
+        write_tables(
+            &mut dsp.controller,
+            &mut state.held,
+            entity,
+            vm,
+            dsp.sample_rate,
+        );
+    }
+
+    if sched_dropped > 0 {
+        log::warn!(
+            "bevy_gantz_plyphon: dropped {sched_dropped} timestamped param \
+             updates (budget {MAX_SCHED_PER_FRAME}/frame); each param still \
+             lands on its final value",
+        );
+    }
+
+    let now = Instant::now();
+    let closed: Vec<_> = state
+        .heads
+        .keys()
+        .copied()
+        .filter(|&e| !heads.contains(e))
+        .collect();
+    for entity in closed {
+        retire_head(&mut dsp.controller, state, entity, now);
+    }
+    sweep(&mut dsp.controller, state, now);
+}
+
+fn process_engine_events(dsp: &mut DspEngine, state: &mut HeadSynths, cmds: &mut Commands) {
     // Tick NRT cleanup off the audio thread. Drops freed synths and surfaces
     // events.
     dsp.nrt.process();
@@ -296,193 +361,133 @@ pub(super) fn drive_synths(
     // Drop retired compiled defs once the audio thread is done with them.
     // Frees without a follow-up install would otherwise linger in `retiring`.
     dsp.controller.reap_retired_defs();
+}
 
-    let out_channels = dsp.out_channels;
-    let sample_rate = dsp.sample_rate;
-    let mut live: HashSet<Entity> = HashSet::new();
-    let mut sched_budget = MAX_SCHED_PER_FRAME;
-    let mut sched_dropped = 0;
-
-    for (entity, head_ref) in heads.iter() {
-        live.insert(entity);
-        let Some(graph_ca) = registry.head_commit(&head_ref.0).map(|c| c.graph) else {
-            continue;
-        };
-        // The head's committed graph, read from the reified cache. See
-        // `bevy_gantz::head::WorkingGraph`. A cache miss, for example an
-        // unknown-tag reify failure, keeps the previous synths.
-        let Some(graph) = reified.get(&graph_ca) else {
-            continue;
-        };
-        let muted = gui_state
-            .0
-            .open_heads
-            .get(&head_ref.0)
-            .is_some_and(|s| s.muted);
-
-        // Structural sync, only when the committed graph changed. Flattening
-        // first splices any nested graphs, resolved through the registry, into
-        // one flat graph whose nodes carry their original nested paths. A
-        // flatten error is a ref cycle or an unresolvable ref, both forbidden
-        // upstream. Then keep the previous synths and park the head at this
-        // graph address so the error logs once per commit, not every frame.
-        // Either way the outcome lands on the head as a `DspHead` for the GUI.
-        let stale = state
-            .heads
-            .get(&entity)
-            .is_none_or(|h| h.graph != graph_ca || h.retry);
-        if stale {
-            let flat_children = flatten_from_registry(graph, &reified).and_then(|flat| {
-                let children = flatten_instance_children(&flat, &reified)?;
-                Ok((flat, children))
-            });
-            let dsp_head = match flat_children {
-                Ok((flat, children)) => structural_sync(
-                    &mut dsp.controller,
-                    state,
-                    buffer_blobs(&registry),
-                    entity,
-                    graph_ca,
-                    &flat,
-                    &children,
-                    out_channels,
-                    sample_rate,
-                    muted,
-                    vms.get_mut(&entity),
-                ),
-                Err(e) => {
-                    log::error!(
-                        "bevy_gantz_plyphon: flattening nested graphs failed ({e}), \
-                         keeping the previous synths"
-                    );
-                    park_head(state, entity, graph_ca);
-                    DspHead {
-                        status: DeriveStatus::FlattenError(e.to_string()),
-                        outputs: 0,
-                        view: format!("{e} - keeping the previous synths").into(),
-                        shapes: Default::default(),
-                    }
-                }
-            };
-            cmds.entity(entity).insert(dsp_head);
-        }
-
-        if let Some(head) = state.heads.get_mut(&entity) {
-            sync_mute(&mut dsp.controller, head, muted);
-        }
-
-        // Param sync. Drain each param's queued control updates and schedule
-        // them ahead of the dsp clock. Direct untimestamped value edits apply
-        // immediately.
-        let (Some(head), Some(vm)) = (state.heads.get_mut(&entity), vms.get_mut(&entity)) else {
-            continue;
-        };
-        for synth in &mut head.parts {
-            let node_id = synth.node_id;
-            let mut backend = Embedded::new(&mut dsp.controller);
-            for slot in &mut synth.params {
-                let Some((value, pending)) = drain_bound(vm, &slot.node_path, slot.key.as_deref())
-                else {
-                    continue;
-                };
-                let value = value as f32;
-                if pending.is_empty() {
-                    // No automation this frame. Apply a direct inspector edit
-                    // immediately, only when the value changed.
-                    if slot.last.map(f32::to_bits) != Some(value.to_bits()) {
-                        if let Err(e) = backend.set_control(node_id, slot.index, value) {
-                            log::error!("bevy_gantz_plyphon: set_control failed: {e:?}");
-                        }
-                        slot.last = Some(value);
-                    }
-                } else {
-                    // Timestamped automation. Schedule each update at its own time
-                    // plus the lead, preserving the inter-tick spacing, within the
-                    // frame's shared budget.
-                    let lead = dsp_config.0.sched_lead.as_secs_f64();
-                    let batch: Vec<(u64, f32)> = pending
-                        .into_iter()
-                        .map(|(t, v)| (osc(t + lead), v as f32))
-                        .collect();
-                    sched_dropped += gantz_plyphon::backend::schedule_batch(
-                        &mut backend,
-                        node_id,
-                        slot.index,
-                        &batch,
-                        &mut sched_budget,
-                    );
-                    // The latest queued value is now current. Record it so a later
-                    // immediate pass does not resend it.
-                    slot.last = Some(value);
-                }
-            }
-
-            // Scope sync. Drain each `~scopeout`'s scope stream and append every
-            // streamed sample into its per-channel ring state. That is the
-            // list-of-rings its control `expr` surfaces on a trigger push.
-            // `push_ring` deinterleaves and keeps the last `size` frames per
-            // channel.
-            for scope in &mut synth.resources.scopes {
-                let mut samples = Vec::new();
-                while let Some(chunk) = scope.consumer.pop_filled() {
-                    samples.extend_from_slice(chunk.filled_samples());
-                    scope.consumer.recycle(chunk);
-                }
-                if !samples.is_empty() {
-                    gantz_plyphon::monitor::push_ring(
-                        vm,
-                        &scope.node_path,
-                        &samples,
-                        scope.size,
-                        scope.channels,
-                    );
-                }
-            }
-        }
-
-        // Table sync. Write each new table of a `~buffer` into its buffers.
-        write_tables(
+/// Flatten nested graphs on a new commit or a retry. Keep the previous
+/// synths if a reference cannot be resolved.
+fn sync_graph(
+    dsp: &mut DspEngine,
+    state: &mut HeadSynths,
+    assets: &BufferBlobs,
+    entity: Entity,
+    graph_ca: ca::GraphAddr,
+    graph: &Graph<gantz_egui::node::DynNode>,
+    reified: &GraphCache,
+    muted: bool,
+    vm: Option<&mut Engine>,
+) -> DspHead {
+    let flat_children = flatten_from_registry(graph, reified).and_then(|flat| {
+        let children = flatten_instance_children(&flat, reified)?;
+        Ok((flat, children))
+    });
+    match flat_children {
+        Ok((flat, children)) => structural_sync(
             &mut dsp.controller,
-            &mut state.held,
+            state,
+            assets,
             entity,
+            graph_ca,
+            &flat,
+            &children,
+            dsp.out_channels,
+            dsp.sample_rate,
+            muted,
             vm,
-            sample_rate,
-        );
-    }
-
-    if sched_dropped > 0 {
-        log::warn!(
-            "bevy_gantz_plyphon: dropped {sched_dropped} timestamped param \
-             updates (budget {MAX_SCHED_PER_FRAME}/frame); each param still \
-             lands on its final value",
-        );
-    }
-
-    // Fade out synths whose heads are closed. Their defs are freed now. That
-    // is safe, since a running synth holds its own compiled def until freed.
-    let stale: Vec<Entity> = state
-        .heads
-        .keys()
-        .copied()
-        .filter(|e| !live.contains(e))
-        .collect();
-    for e in stale {
-        if let Some(head) = state.heads.remove(&e) {
-            for synth in head.parts {
-                fade_out(&mut dsp.controller, state, e, synth);
+        ),
+        Err(e) => {
+            log::error!(
+                "bevy_gantz_plyphon: flattening nested graphs failed ({e}), \
+                 keeping the previous synths"
+            );
+            park_head(state, entity, graph_ca);
+            DspHead {
+                status: DeriveStatus::FlattenError(e.to_string()),
+                outputs: 0,
+                view: format!("{e} - keeping the previous synths").into(),
+                shapes: Default::default(),
             }
         }
-        state.bus_alloc.release_head(e, Instant::now());
     }
+}
 
-    // Sweep crossfade-retired synths, freeing those whose fade has died away,
-    // and return quarantined bus runs whose grace has passed.
-    for f in expire_fades(&mut state.fading, Instant::now()) {
-        let _ = Embedded::new(&mut dsp.controller).free_node(f.node_id);
-        free_resources(&mut dsp.controller, state, f.resources, Instant::now());
+/// Send inspector edits immediately. Schedule automation at its original
+/// spacing with a single command budget shared by all heads.
+fn sync_params(
+    controller: &mut Controller,
+    synth: &mut PartSynth,
+    vm: &mut Engine,
+    lead: f64,
+    budget: &mut usize,
+) -> usize {
+    let node_id = synth.node_id;
+    let mut backend = Embedded::new(controller);
+    let mut dropped = 0;
+    for slot in &mut synth.params {
+        let Some((value, pending)) = drain_bound(vm, &slot.node_path, slot.key.as_deref()) else {
+            continue;
+        };
+        let value = value as f32;
+        if pending.is_empty() {
+            if slot.last.map(f32::to_bits) == Some(value.to_bits()) {
+                continue;
+            }
+            if let Err(e) = backend.set_control(node_id, slot.index, value) {
+                log::error!("bevy_gantz_plyphon: set_control failed: {e:?}");
+            }
+        } else {
+            let batch: Vec<(u64, f32)> = pending
+                .into_iter()
+                .map(|(t, v)| (osc(t + lead), v as f32))
+                .collect();
+            dropped += gantz_plyphon::backend::schedule_batch(
+                &mut backend,
+                node_id,
+                slot.index,
+                &batch,
+                budget,
+            );
+        }
+        slot.last = Some(value);
     }
-    state.bus_alloc.sweep(Instant::now());
-    state.bufnum_alloc.sweep(Instant::now());
+    dropped
+}
+
+/// Recycle filled chunks before appending the interleaved samples to the VM rings.
+fn sync_scopes(scopes: &mut [ScopeSlot], vm: &mut Engine, samples: &mut Vec<f32>) {
+    for scope in scopes {
+        samples.clear();
+        while let Some(chunk) = scope.consumer.pop_filled() {
+            samples.extend_from_slice(chunk.filled_samples());
+            scope.consumer.recycle(chunk);
+        }
+        if !samples.is_empty() {
+            gantz_plyphon::monitor::push_ring(
+                vm,
+                &scope.node_path,
+                samples,
+                scope.size,
+                scope.channels,
+            );
+        }
+    }
+}
+
+fn retire_head(controller: &mut Controller, state: &mut HeadSynths, entity: Entity, now: Instant) {
+    if let Some(head) = state.heads.remove(&entity) {
+        for synth in head.parts {
+            fade_out(controller, state, entity, synth, now);
+        }
+    }
+    state.bus_alloc.release_head(entity, now);
+}
+
+fn sweep(controller: &mut Controller, state: &mut HeadSynths, now: Instant) {
+    for f in expire_fades(&mut state.fading, now) {
+        let _ = Embedded::new(controller).free_node(f.node_id);
+        free_resources(controller, state, f.resources, now);
+    }
+    state.bus_alloc.sweep(now);
+    state.bufnum_alloc.sweep(now);
 }
 
 /// Read a bound param's current value and drain its queued `(time, value)`
@@ -524,6 +529,9 @@ fn drop_failed_synths(
     state: &mut HeadSynths,
     failed: &[i32],
 ) -> Vec<Entity> {
+    if failed.is_empty() {
+        return Vec::new();
+    }
     let now = Instant::now();
     let mut failed_heads: Vec<Entity> = Vec::new();
     for &id in failed {
@@ -560,17 +568,16 @@ fn expire_fades(fading: &mut Vec<FadingSynth>, now: Instant) -> Vec<FadingSynth>
     for f in fading.iter() {
         *backlog.entry(f.entity).or_default() += 1;
     }
-    let mut expired = Vec::new();
-    for f in std::mem::take(fading) {
-        let count = backlog.get_mut(&f.entity).expect("counted above");
-        if f.deadline <= now || *count > MAX_FADING_PER_HEAD {
-            *count -= 1;
-            expired.push(f);
-        } else {
-            fading.push(f);
-        }
-    }
-    expired
+    fading
+        .extract_if(.., |f| {
+            let count = backlog.get_mut(&f.entity).expect("counted above");
+            let due = f.deadline <= now || *count > MAX_FADING_PER_HEAD;
+            if due {
+                *count -= 1;
+            }
+            due
+        })
+        .collect()
 }
 
 /// Hold `head`'s `~out` fade gains at zero when `muted`, else at unity, and
@@ -664,21 +671,15 @@ where
     N: ToNodeDsp,
 {
     let now = Instant::now();
-    let derive_start = Instant::now();
     let resolve = |ca: &gantz_ca::ContentAddr| children.get(ca);
     let template_result = derive_template(graph, out_channels, &resolve, &mut state.def_cache);
-    log::debug!("Derived synthdef template ({:?})", derive_start.elapsed());
-    let derived: Vec<ResolvedPart> = match template_result {
+    log::debug!("Derived synthdef template ({:?})", now.elapsed());
+    let mut derived: Vec<ResolvedPart> = match template_result {
         Ok(template) => instantiate(&template, &state.def_cache),
         // No dsp sink to root any synthdef at. Fade every region out. Freeing
         // the defs now is safe, since a fading synth holds its own compiled copy.
         Err(gantz_plyphon::DeriveError::NoSink) => {
-            if let Some(head) = state.heads.remove(&entity) {
-                for synth in head.parts {
-                    fade_out(controller, state, entity, synth);
-                }
-            }
-            state.bus_alloc.release_head(entity, now);
+            retire_head(controller, state, entity, Instant::now());
             // An empty entry parks the head at this graph address so sinkless
             // graphs do not re-derive every frame.
             state.heads.insert(
@@ -714,22 +715,7 @@ where
         }
     };
 
-    // The GUI's readable rendering and the merged per-port shapes, taken
-    // before the planning loop below consumes `derived`.
-    let view: std::sync::Arc<str> = describe_parts(&derived).into();
-    let shapes: std::sync::Arc<gantz_plyphon::PortShapes> = std::sync::Arc::new(
-        derived
-            .iter()
-            .flat_map(|r| r.shapes.iter().map(|(k, v)| (k.clone(), *v)))
-            .collect(),
-    );
-    let n_parts = derived.len();
-    let outputs = derived
-        .iter()
-        .flat_map(|r| &r.gains)
-        .filter(|g| g.sink == FadeSink::Output)
-        .count();
-
+    let snapshot = describe_head(&mut derived);
     // Release bus runs whose keys are gone from the derivation.
     let live_buses: HashSet<&BusKey> = derived
         .iter()
@@ -740,13 +726,6 @@ where
         .bus_alloc
         .retain_head(entity, now, |key| live_buses.contains(key));
 
-    // Plan each part. Keep the running synth when key, sig and wiring match.
-    // Else spawn a replacement and fade any predecessor once the replacement
-    // is up.
-    enum Plan {
-        Keep(PartSynth),
-        Spawn(ResolvedPart, u64, Option<PartSynth>),
-    }
     let prev = state.heads.remove(&entity);
     let prev_muted = prev.as_ref().map_or(muted, |h| h.muted);
     // A retry of the same graph keeps counting failed spawns. A new graph
@@ -756,72 +735,29 @@ where
         .filter(|h| h.graph == graph_ca)
         .map_or(0, |h| h.failures);
     let mut prev = prev.map(|h| h.parts).unwrap_or_default();
-    let mut plans: Vec<Plan> = Vec::with_capacity(derived.len());
-    for r in derived {
-        let wiring = wiring_hash(&r);
-        match prev.iter().position(|p| p.key == r.key) {
-            Some(ix) => {
-                let mut p = prev.remove(ix);
-                if p.sig == r.sig && p.wiring == wiring {
-                    // Structure and wiring unchanged, for example a non-dsp
-                    // edit or a ring-size edit that is not in the def. Keep the
-                    // synth, its param slots and its cued scope streams.
-                    // Refresh each tap's ring `size` in case a size edit
-                    // changed it.
-                    for m in &r.monitors {
-                        if let Some(slot) = p
-                            .resources
-                            .scopes
-                            .iter_mut()
-                            .find(|s| s.node_path == m.node_path)
-                        {
-                            slot.size = m.size;
-                            // A width change always changes the `ScopeOut` unit's
-                            // input count and thus the sig, so it cannot reach here.
-                            debug_assert_eq!(
-                                slot.channels, m.channels,
-                                "sig-unchanged sync must not change a scope's width",
-                            );
-                        }
-                    }
-                    plans.push(Plan::Keep(p));
-                } else {
-                    plans.push(Plan::Spawn(r, wiring, Some(p)));
-                }
-            }
-            None => plans.push(Plan::Spawn(r, wiring, None)),
-        }
-    }
+    let plans = plan_parts(derived, &mut prev);
     // Parts that disappeared entirely fade out and free their defs.
     for old in prev {
-        fade_out(controller, state, entity, old);
+        fade_out(controller, state, entity, old, Instant::now());
     }
-
-    // Each spawn's node-tree anchor is the first kept synth later in topo
-    // order, else the tail. Spawning `Before` it keeps writers ahead of
-    // readers. Successive spawns before the same anchor preserve their
-    // relative order.
-    let anchors: Vec<Option<i32>> = (0..plans.len())
-        .map(|i| {
-            plans[i + 1..].iter().find_map(|p| match p {
-                Plan::Keep(k) => Some(k.node_id),
-                Plan::Spawn(..) => None,
-            })
-        })
-        .collect();
 
     let mut parts: Vec<PartSynth> = Vec::with_capacity(plans.len());
     let mut transient_failure = false;
-    for (plan, anchor) in plans.into_iter().zip(anchors) {
+    for plan in plans {
         match plan {
-            Plan::Keep(k) => parts.push(k),
-            Plan::Spawn(r, wiring, old) => {
+            Plan::Keep(synth) => parts.push(synth),
+            Plan::Spawn {
+                part,
+                wiring,
+                old,
+                anchor,
+            } => {
                 match spawn_part(
                     controller,
                     state,
                     assets,
                     entity,
-                    r,
+                    part,
                     wiring,
                     sample_rate,
                     anchor,
@@ -830,14 +766,11 @@ where
                 ) {
                     Ok(synth) => {
                         if let Some(old) = old {
-                            fade_out(controller, state, entity, old);
+                            fade_out(controller, state, entity, old, Instant::now());
                         }
                         parts.push(synth);
                     }
-                    // Keep the old synth playing untouched on failure. That is
-                    // better than the silence a teardown would leave. A
-                    // transient failure on a full command ring marks the head
-                    // for a convergent re-sync next frame.
+                    // Keep the previous synth playing if the replacement failed.
                     Err(e) => {
                         transient_failure |= matches!(e, SpawnError::Transient);
                         parts.extend(old);
@@ -857,12 +790,83 @@ where
         },
     );
 
+    snapshot
+}
+
+/// Move the absolute port paths into the GUI snapshot before consuming the parts.
+fn describe_head(derived: &mut [ResolvedPart]) -> DspHead {
+    let view = describe_parts(derived).into();
+    let shapes = derived
+        .iter_mut()
+        .flat_map(|part| std::mem::take(&mut part.shapes))
+        .collect();
+    let outputs = derived
+        .iter()
+        .flat_map(|r| &r.gains)
+        .filter(|g| g.sink == FadeSink::Output)
+        .count();
     DspHead {
-        status: DeriveStatus::Ok { parts: n_parts },
+        status: DeriveStatus::Ok {
+            parts: derived.len(),
+        },
         outputs,
         view,
-        shapes,
+        shapes: std::sync::Arc::new(shapes),
     }
+}
+
+enum Plan {
+    Keep(PartSynth),
+    Spawn {
+        part: ResolvedPart,
+        wiring: u64,
+        old: Option<PartSynth>,
+        anchor: Option<i32>,
+    },
+}
+
+/// Match each part to its previous synth. Leave disappeared synths in `prev`
+/// for retirement in their original order.
+fn plan_parts(derived: Vec<ResolvedPart>, prev: &mut Vec<PartSynth>) -> Vec<Plan> {
+    let mut plans = Vec::with_capacity(derived.len());
+    for part in derived {
+        let wiring = wiring_hash(&part);
+        let old = prev
+            .iter()
+            .position(|p| p.key == part.key)
+            .map(|i| prev.remove(i));
+        match old {
+            Some(mut synth) if synth.sig == part.sig && synth.wiring == wiring => {
+                // A ring size edit leaves the structure unchanged. A channel count edit cannot.
+                let scopes = &mut synth.resources.scopes;
+                for monitor in &part.monitors {
+                    if let Some(slot) = scopes.iter_mut().find(|s| s.node_path == monitor.node_path)
+                    {
+                        slot.size = monitor.size;
+                        debug_assert_eq!(slot.channels, monitor.channels);
+                    }
+                }
+                plans.push(Plan::Keep(synth));
+            }
+            old => plans.push(Plan::Spawn {
+                part,
+                wiring,
+                old,
+                anchor: None,
+            }),
+        }
+    }
+
+    // Spawn before the next kept synth in topological order. Consecutive
+    // spawns share an anchor and retain their writer-before-reader order.
+    let mut next = None;
+    for plan in plans.iter_mut().rev() {
+        match plan {
+            Plan::Keep(synth) => next = Some(synth.node_id),
+            Plan::Spawn { anchor, .. } => *anchor = next,
+        }
+    }
+    plans
 }
 
 /// Why a part failed to spawn.
@@ -1107,8 +1111,13 @@ fn initial_params(
 /// the slowest ramp has died away. A synth with no gains, for example a
 /// monitor-only one, has no audible output to de-click and is freed
 /// immediately.
-fn fade_out(controller: &mut Controller, state: &mut HeadSynths, entity: Entity, synth: PartSynth) {
-    let now = Instant::now();
+fn fade_out(
+    controller: &mut Controller,
+    state: &mut HeadSynths,
+    entity: Entity,
+    synth: PartSynth,
+    now: Instant,
+) {
     if synth.gains.is_empty() {
         let _ = Embedded::new(controller).free_node(synth.node_id);
         free_resources(controller, state, synth.resources, now);

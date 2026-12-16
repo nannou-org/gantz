@@ -319,6 +319,14 @@ fn playbuf_sounds_through_out() {
     }
     let rms = (out.iter().map(|v| v * v).sum::<f32>() / out.len() as f32).sqrt();
     assert!(rms > 0.05, "playbuf -> out must sound: rms={rms}");
+
+    let now = Instant::now();
+    fade_out(&mut controller, &mut state, entity, synth, now);
+    assert!(state.shared_defs.is_empty());
+    sweep(&mut controller, &mut state, now);
+    assert_eq!(state.held.len(), 1, "keep the asset through the fade");
+    sweep(&mut controller, &mut state, now + FADE_GRACE);
+    assert!(state.held.is_empty());
 }
 
 /// End-to-end looper. A sine records into a `~buffer` through

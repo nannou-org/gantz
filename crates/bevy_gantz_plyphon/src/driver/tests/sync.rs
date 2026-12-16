@@ -339,3 +339,44 @@ fn structural_edit_in_stable_region_reinstalls_def() {
         "frame 2 (sinosc connected) must sound: rms={rms2}"
     );
 }
+
+#[test]
+fn consecutive_spawns_share_the_next_kept_node_as_anchor() {
+    let graph = sine_out_child();
+    let map = HashMap::new();
+    let (flat, _) = flatten_head(&graph, &map);
+    let mut cache = DefCache::new();
+    let template = derive_template(&flat, 1, &|_| None, &mut cache).unwrap();
+    let part = |key| {
+        let mut part = instantiate(&template, &cache).pop().unwrap();
+        part.key = key;
+        part
+    };
+    let kept = part(3);
+    let synth = PartSynth {
+        key: kept.key,
+        def_name: kept.def.name.clone(),
+        node_id: 42,
+        sig: kept.sig,
+        wiring: wiring_hash(&kept),
+        params: Vec::new(),
+        resources: PartResources::default(),
+        gains: kept.gains,
+    };
+    let plans = plan_parts((1..=4).map(part).collect(), &mut vec![synth]);
+    assert!(matches!(
+        plans.as_slice(),
+        [
+            Plan::Spawn {
+                anchor: Some(42),
+                ..
+            },
+            Plan::Spawn {
+                anchor: Some(42),
+                ..
+            },
+            Plan::Keep(_),
+            Plan::Spawn { anchor: None, .. },
+        ]
+    ));
+}
