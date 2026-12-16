@@ -859,7 +859,7 @@ impl<'a> Gantz<'a> {
         // tree. Under `HostNative` the host draws them as OS windows instead.
         if self.pane_window_mode == PaneWindowMode::EguiWindow {
             for pane in &mut windowed {
-                let title = pane_title(&self, &*access, &state.graphs, focused_head, pane);
+                let title = pane_title(&self, &*access, &state.graphs, response.focused_head, pane);
                 let mut open = true;
                 let min = pane_min_size(pane);
                 egui::Window::new(title)
@@ -874,10 +874,11 @@ impl<'a> Gantz<'a> {
                                 gantz: &mut self,
                                 state: &mut *state,
                                 access: &mut *access,
-                                focused_head,
+                                focused_head: response.focused_head,
                                 response: &mut response,
                             };
                             render_pane(&mut cx, ui, pane);
+                            response.focused_head = cx.focused_head;
                         });
                     });
                 if !open {
@@ -906,7 +907,7 @@ impl<'a> Gantz<'a> {
             .iter()
             .map(|pane| WindowedPane {
                 pane: pane.clone(),
-                title: pane_title(&self, &*access, &state.graphs, focused_head, pane),
+                title: pane_title(&self, &*access, &state.graphs, response.focused_head, pane),
             })
             .collect();
 
@@ -976,6 +977,7 @@ impl<'a> Gantz<'a> {
             response: &mut response,
         };
         render_pane(&mut cx, ui, pane);
+        response.focused_head = cx.focused_head;
         response
     }
 }

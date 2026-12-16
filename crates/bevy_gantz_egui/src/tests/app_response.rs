@@ -159,7 +159,7 @@ fn settings_changes_reach_their_resources() {
 }
 
 #[test]
-fn popouts_dispatch_in_order_and_skip_cache_refresh_without_edits() {
+fn clicking_a_graph_popout_changes_focus_for_the_next_pane() {
     use crate::RegisterResponseExt;
     use bevy_ecs::system::RunSystemOnce;
     use bevy_egui::egui;
@@ -194,8 +194,8 @@ fn popouts_dispatch_in_order_and_skip_cache_refresh_without_edits() {
                 seen.0.push((event.head, event.data));
             },
         );
-    for key in ["left", "right"] {
-        let name = key.parse().unwrap();
+    for (key, graph) in [("before", "left"), ("after", "right")] {
+        let name = graph.parse().unwrap();
         commit_named(&mut app, &name);
         let world = app.world_mut();
         world.trigger(head::OpenEvent(Head::Branch(name)));
@@ -207,24 +207,62 @@ fn popouts_dispatch_in_order_and_skip_cache_refresh_without_edits() {
     }
     super::refresh_app_cache(&mut app);
     let world = app.world_mut();
-    let focused = world.resource::<head::HeadTabOrder>()[1];
+    let left = world.resource::<head::HeadTabOrder>()[0];
+    let right = world.resource::<head::HeadTabOrder>()[1];
+    assert_eq!(world.resource::<head::FocusedHead>().0, Some(right));
+    world
+        .non_send_mut::<head::HeadVms>()
+        .0
+        .insert(left, steel::steel_vm::engine::Engine::new_base());
+    let pane = world
+        .resource_mut::<crate::GuiState>()
+        .graphs
+        .open_pane(Head::Branch("left".parse().unwrap()));
     world.clear_trackers();
     world
-        .run_system_once(|mut pass: crate::gui::GuiPass| {
-            let windows = ["left", "right"].map(|key| {
+        .run_system_once(move |mut pass: crate::gui::GuiPass| {
+            let graph = egui::Context::default();
+            let pos = egui::pos2(320.0, 320.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            let begin = |event| {
+                graph.begin_pass(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(480.0, 480.0),
+                    )),
+                    events: vec![event],
+                    ..Default::default()
+                })
+            };
+            let window = (graph.clone(), Some(Pane::Graph(pane)));
+            for event in [egui::Event::PointerMoved(pos), button(true)] {
+                begin(event);
+                crate::gui::render_windows(&mut pass, [window.clone()]);
+                let _ = graph.end_pass();
+            }
+            // The probes report the focused head on either side of the click.
+            begin(button(false));
+            let [before, after] = ["before", "after"].map(|key| {
                 let ctx = egui::Context::default();
                 ctx.begin_pass(Default::default());
                 (ctx, Some(Pane::Ext(key.into())))
             });
+            let windows = [before, window, after];
             crate::gui::render_windows(&mut pass, windows.clone());
             for (ctx, _) in windows {
                 let _ = ctx.end_pass();
             }
         })
         .unwrap();
+    assert_eq!(world.resource::<head::FocusedHead>().0, Some(left));
     assert_eq!(
         world.resource::<Seen>().0,
-        [(focused, "left"), (focused, "right")]
+        [(right, "before"), (left, "after")]
     );
     assert!(!world.is_resource_changed::<crate::GraphCache>());
 }
