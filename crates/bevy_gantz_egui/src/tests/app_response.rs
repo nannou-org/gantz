@@ -160,6 +160,13 @@ fn settings_changes_reach_their_resources() {
 
 #[test]
 fn clicking_a_graph_popout_changes_focus_for_the_next_pane() {
+    // Click both the empty graph hint and the uncovered scene below it.
+    for offset in [240.0, 320.0] {
+        check_popout_focus(bevy_egui::egui::pos2(offset, offset));
+    }
+}
+
+fn check_popout_focus(pos: bevy_egui::egui::Pos2) {
     use crate::RegisterResponseExt;
     use bevy_ecs::system::RunSystemOnce;
     use bevy_egui::egui;
@@ -222,7 +229,6 @@ fn clicking_a_graph_popout_changes_focus_for_the_next_pane() {
     world
         .run_system_once(move |mut pass: crate::gui::GuiPass| {
             let graph = egui::Context::default();
-            let pos = egui::pos2(320.0, 320.0);
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
