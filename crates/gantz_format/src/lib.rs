@@ -191,6 +191,75 @@ mod tests {
         );
     }
 
+    #[test]
+    fn commits_sharing_a_graph_survive_a_round_trip() {
+        let loaded = parse(
+            r#"(graph original (k (node "Knob" (value 1))))
+               (graph edited (k (node "Knob" (value 2))))
+               (commits
+                 (base (time 1 0) (graph original))
+                 (edit (time 3 0) (parent base) (graph edited))
+                 (revert (time 2 0) (parent edit) (merge-parents base) (graph original)))
+               (names (start base) (main revert))"#,
+        )
+        .unwrap();
+        let commits = loaded.registry.commits();
+        assert_eq!(commits.len(), 3);
+        let start = loaded.names["start"];
+        let main = loaded.names["main"];
+        assert_eq!(loaded.graph_head[&Addr::Label("original".into())], main);
+        assert_eq!(commits[&main].graph, commits[&start].graph);
+        let edit = commits[&main].parent.unwrap();
+        assert_eq!(commits[&edit].parent, Some(start));
+        assert_eq!(commits[&main].merge_parents, [start]);
+
+        let dumped = to_string_with(&loaded.registry, &CoreSugar, &[]).unwrap();
+        let reloaded = parse(&dumped.text).unwrap();
+        assert_eq!(reloaded.registry.commits(), commits);
+        assert_eq!(reloaded.names, loaded.names);
+    }
+
+    #[test]
+    fn an_early_child_does_not_break_a_parent_hash_reference() {
+        let root = parse("(graph original)").unwrap().names["original"];
+        let prefix = &root.to_string()[..8];
+        for base in ["base".to_owned(), format!("\"{root}\"")] {
+            let loaded = parse(&format!(
+                r#"(graph g)
+                   (commits
+                     (child (parent tip) (graph g))
+                     ({base} (graph g))
+                     (tip (parent "{prefix}") (graph g)))
+                   (names (main child))"#,
+            ))
+            .unwrap();
+            let commits = loaded.registry.commits();
+            let tip = commits[&loaded.names["main"]].parent.unwrap();
+            assert_eq!(commits[&tip].parent, Some(root));
+        }
+    }
+
+    #[test]
+    fn malformed_commit_histories_are_rejected() {
+        for entries in [
+            "(a (graph g)) (a (graph g))",
+            "(a (graph missing))",
+            "(a (parent b) (graph g)) (b (merge-parents a) (graph g))",
+        ] {
+            let text = format!("(graph g) (commits {entries})");
+            assert!(
+                matches!(
+                    parse(&text),
+                    Err(FormatError {
+                        kind: ErrorKind::Malformed(_),
+                        ..
+                    })
+                ),
+                "{text}"
+            );
+        }
+    }
+
     /// Merge commits round-trip their extra parents via the additive
     /// `(merge-parents ...)` clause. Ordinary commits are written without it.
     #[test]
@@ -328,6 +397,19 @@ mod seed_tests {
             .find_map(|nd| gantz_core::data::reify_node_concrete(nd).ok())
             .expect("a ref node");
         node.ref_.content_addr()
+    }
+
+    #[test]
+    fn a_label_pin_depends_on_the_old_graph_instead_of_the_current_head() {
+        let text = "(graph caller (r (ref target old)))
+                    (graph previous)
+                    (graph current (r (ref foreign)))
+                    (commits (old (graph previous)) (new (parent old) (graph current)))
+                    (names (target new) (original old))";
+        let seed = BTreeMap::from([("foreign".to_owned(), seed_graph())]);
+        let loaded = parse(text, &seed).unwrap();
+        let old = loaded.registry.commits()[&loaded.names["original"]].graph;
+        assert_eq!(ref_addr_of(&loaded, "caller"), old.into());
     }
 
     /// A reference to a name the document does not define fails with

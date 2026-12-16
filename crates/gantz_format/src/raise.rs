@@ -1,8 +1,8 @@
 //! Raises a registry into a [`Document`] and serializes it.
 //!
 //! The output mirrors the registry's three maps. Those are a
-//! `(graph "<addr>" ...)` body per graph, a flat `(commits ...)` table with one
-//! head commit per graph, and a `(names ...)` table. Nodes get generated
+//! `(graph "<addr>" ...)` body per graph, a flat `(commits ...)` table and a
+//! `(names ...)` table. Nodes get generated
 //! `{keyword}{index}` labels and are written straight from their stored
 //! [`NodeData`] form. No node type is involved. The returned [`Dumped`] also
 //! exposes the id and node labels emitted per graph. An extender needs those
@@ -52,11 +52,8 @@ pub fn raise(
     let mut graphs = HashMap::new();
 
     // Write commits ascending by timestamp then address, and graphs by the
-    // newest commit pointing at them. The registry maps are unordered, but
-    // document order matters on load. A commit's parents, merge parents
-    // included, resolve only against already-built commits, and the last
-    // commit declared per graph wins as its head. See `lower`. Time order
-    // keeps ancestry intact across a round-trip and the output stable.
+    // newest commit pointing at them. The last declaration for each graph
+    // selects its layout head. See `lower`.
     let mut commits: Vec<_> = registry.commits().iter().collect();
     commits.sort_by_key(|&(ca, c)| (c.timestamp, *ca));
     let mut newest: HashMap<gantz_ca::GraphAddr, gantz_ca::Timestamp> = HashMap::new();

@@ -1,9 +1,9 @@
 //! Lowers a [`Document`] into a registry, plus the context an extender needs.
 //!
-//! The document mirrors the registry's three maps. Those are graph bodies
+//! The document mirrors the three registry maps. Those are graph bodies
 //! keyed by a file-local id, a flat `(commits ...)` table and a `(names ...)`
 //! table. Graphs are built in dependency order, so a graph that `ref`s another
-//! is built after it and references resolve to known commits. A graph whose id
+//! is built after it. Commits follow in parent order. A graph whose id
 //! is a label and which no commit references is a hand-authored named graph.
 //! It auto-registers under that label with a root commit synthesised at `now`.
 
@@ -18,7 +18,7 @@ use gantz_ca::{
 };
 use gantz_core::edge::Edge;
 use gantz_core::node::{Input, Output};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 /// The node-normalization seam threaded through [`crate::from_str_normalized`].
@@ -38,7 +38,7 @@ pub type Normalize<'a> = dyn Fn(Datum) -> Result<NodeData, FormatError> + 'a;
 pub struct Loaded {
     /// The content-addressed registry.
     pub registry: Registry,
-    /// The head commit of each graph id.
+    /// The last declared commit of each graph id, or its synthesised root.
     pub graph_head: HashMap<Addr, CommitAddr>,
     /// The node index of each node label, per graph id.
     pub index: HashMap<Addr, HashMap<String, usize>>,
@@ -56,13 +56,13 @@ pub struct Loaded {
 /// by-name reference resolves to the graph at the name's head. A pinned
 /// address is a graph address.
 struct Resolve<'a> {
-    /// The head graph of each name, for already-built graphs.
-    name_graphs: &'a HashMap<String, GraphAddr>,
+    /// The file-local graph id of each name.
+    name_graphs: &'a HashMap<String, Addr>,
     /// The graph of each commit id, for resolving pinned references by commit
     /// label.
-    commit_graphs: &'a HashMap<Addr, GraphAddr>,
+    commit_graphs: &'a HashMap<Addr, Addr>,
     /// Every graph built so far, for resolving concrete-address prefixes.
-    known: &'a [GraphAddr],
+    graphs: &'a HashMap<Addr, GraphAddr>,
     /// The head graph of each externally-known name, consulted as a fallback
     /// after the document's own names. See [`crate::from_str_normalized`].
     seed: &'a BTreeMap<String, GraphAddr>,
@@ -86,88 +86,61 @@ pub fn lower(
         extra,
     } = doc;
 
-    // Index the document's three tables.
-    let graphs_by_id: HashMap<Addr, &GraphDef> = graphs.iter().map(|g| (g.id.clone(), g)).collect();
-    // The commit pointing at each graph id. At most one per graph.
-    let commit_for_graph: HashMap<Addr, &CommitDecl> =
-        commits.iter().map(|c| (c.graph.clone(), c)).collect();
-    // The graph id of each commit id.
-    let graph_of_commit: HashMap<Addr, Addr> = commits
+    let graphs_by_id: HashMap<_, _> = graphs.iter().map(|g| (g.id.clone(), g)).collect();
+    let graph_of_commit: HashMap<_, _> = commits
         .iter()
         .map(|c| (c.id.clone(), c.graph.clone()))
         .collect();
-    // The names pointing at each commit id.
-    let mut names_of_commit: HashMap<Addr, Vec<String>> = HashMap::new();
-    for decl in &name_decls {
-        names_of_commit
-            .entry(decl.commit.clone())
-            .or_default()
-            .push(decl.name.clone());
-    }
+    // Layouts address graphs directly. Keep the last declared commit as the
+    // head for that lookup, independent of the order needed to build history.
+    let last_commit: HashMap<_, _> = commits.iter().map(|c| (&c.graph, &c.id)).collect();
+    let name_graph = compute_name_to_graph_id(&graphs, &name_decls, &last_commit, &graph_of_commit);
+    let order = topo_order(&graphs, |reference| {
+        let id = match &reference.addr {
+            Some(label @ Addr::Label(_)) => graph_of_commit.get(label),
+            _ => name_graph.get(&reference.name),
+        }?;
+        graphs_by_id.get(id).copied()
+    })?;
 
-    // The graph id of each name, used to order graphs by their references.
-    let name_to_graph_id =
-        compute_name_to_graph_id(&graphs, &name_decls, &commit_for_graph, &graph_of_commit);
-    let order = topo_order(&graphs, &graphs_by_id, &name_to_graph_id)?;
-
-    let mut registry: Registry = Registry::default();
-    let mut names: HashMap<String, CommitAddr> = HashMap::new();
-    let mut name_graphs: HashMap<String, GraphAddr> = HashMap::new();
-    let mut commit_ids: HashMap<Addr, CommitAddr> = HashMap::new();
-    let mut commit_graphs: HashMap<Addr, GraphAddr> = HashMap::new();
-    let mut known_commits: Vec<CommitAddr> = Vec::new();
-    let mut known_graphs: Vec<GraphAddr> = Vec::new();
-    let mut graph_head: HashMap<Addr, CommitAddr> = HashMap::new();
-    let mut index: HashMap<Addr, HashMap<String, usize>> = HashMap::new();
-
-    for id in &order {
-        let def = graphs_by_id[id];
+    let mut registry = Registry::default();
+    let mut graph_addrs = HashMap::new();
+    let mut index = HashMap::new();
+    for def in order {
         let resolve = Resolve {
-            name_graphs: &name_graphs,
-            commit_graphs: &commit_graphs,
-            known: &known_graphs,
+            name_graphs: &name_graph,
+            commit_graphs: &graph_of_commit,
+            graphs: &graph_addrs,
             seed,
         };
         let (data_graph, index_map) = build_graph(&def.body, &resolve, normalize)?;
-        let g_addr = registry.add_graph(data_graph);
-        known_graphs.push(g_addr);
-        index.insert(id.clone(), index_map);
+        graph_addrs.insert(def.id.clone(), registry.add_graph(data_graph));
+        index.insert(def.id.clone(), index_map);
+    }
 
-        // Build the head commit from the table where present, else a fresh root.
-        let head = match commit_for_graph.get(id) {
-            Some(decl) => {
-                build_commit(&mut registry, decl, g_addr, &commit_ids, &mut known_commits)
+    let mut graph_head = HashMap::new();
+    let mut names = HashMap::new();
+    for (id, &graph) in &graph_addrs {
+        if !last_commit.contains_key(id) {
+            let root = registry.add_commit(Commit::new(now, None, graph));
+            if let Addr::Label(label) = id {
+                names.insert(label.clone(), root);
             }
-            None => {
-                let ca = registry.add_commit(Commit::new(now, None, g_addr));
-                known_commits.push(ca);
-                ca
-            }
-        };
-        graph_head.insert(id.clone(), head);
-
-        // Register names for this commit. Those are the explicit ones from the
-        // names table, plus an auto-name for a hand-authored label graph with
-        // no commit.
-        let mut register = |name: String| {
-            names.insert(name.clone(), head);
-            name_graphs.insert(name.clone(), g_addr);
-            registry.set_head(name.parse().expect("infallible"), head);
-        };
-        match commit_for_graph.get(id) {
-            Some(decl) => {
-                commit_ids.insert(decl.id.clone(), head);
-                commit_graphs.insert(decl.id.clone(), g_addr);
-                if let Some(ns) = names_of_commit.get(&decl.id) {
-                    ns.iter().for_each(|n| register(n.clone()));
-                }
-            }
-            None => {
-                if let Addr::Label(label) = id {
-                    register(label.clone());
-                }
-            }
+            graph_head.insert(id.clone(), root);
         }
+    }
+
+    let commit_ids = build_commits(&mut registry, &commits, &graph_addrs)?;
+    for (graph, commit) in last_commit {
+        graph_head.insert(graph.clone(), commit_ids[commit]);
+    }
+    for decl in name_decls {
+        if let Some(&head) = commit_ids.get(&decl.commit) {
+            names.insert(decl.name, head);
+        }
+    }
+    for (name, &head) in &names {
+        registry.set_head(name.parse().expect("infallible"), head);
     }
 
     // Apply generic metadata sections, semantics as declared in the text.
@@ -191,7 +164,7 @@ pub fn lower(
         graph_head,
         index,
         names,
-        name_graph: name_to_graph_id,
+        name_graph,
         extra,
     })
 }
@@ -260,25 +233,29 @@ fn build_node(
 }
 
 fn resolve_ref_value(refspec: &RefSpec, resolve: &Resolve) -> Result<Datum, FormatError> {
-    let graph_ca = match &refspec.addr {
-        None => resolve
+    let by_name = || {
+        resolve
             .name_graphs
             .get(&refspec.name)
+            .and_then(|id| resolve.graphs.get(id))
             .or_else(|| resolve.seed.get(&refspec.name))
             .copied()
+    };
+    let graph_ca = match &refspec.addr {
+        None => by_name()
             .ok_or_else(|| FormatError::new(ErrorKind::MissingDependency(refspec.name.clone())))?,
-        Some(Addr::Label(label)) => resolve
+        Some(id @ Addr::Label(label)) => resolve
             .commit_graphs
-            .get(&Addr::Label(label.clone()))
+            .get(id)
+            .and_then(|id| resolve.graphs.get(id))
             .copied()
             .ok_or_else(|| FormatError::new(ErrorKind::MissingDependency(label.clone())))?,
         // A pinned address is advisory. If it does not resolve, fall back to
         // the reference's name. This is rare, since a graph address is
         // independent of commit re-rooting, but a document may pin a graph
         // version it does not carry.
-        Some(Addr::Concrete(hex)) => resolve_graph(hex, resolve.known)
-            .or_else(|| resolve.name_graphs.get(&refspec.name).copied())
-            .or_else(|| resolve.seed.get(&refspec.name).copied())
+        Some(Addr::Concrete(hex)) => resolve_prefix(hex, resolve.graphs.values().copied())
+            .or_else(by_name)
             .ok_or_else(|| FormatError::new(ErrorKind::MissingDependency(hex.clone())))?,
     };
     let content: ContentAddr = graph_ca.into();
@@ -307,68 +284,79 @@ fn resolve_ref_value(refspec: &RefSpec, resolve: &Resolve) -> Result<Datum, Form
     ))
 }
 
-/// Build the head commit described by `decl`, pointing at the just-built graph
-/// `g_addr`.
-fn build_commit(
+/// A revert can make an old graph depend on a newer one in the commit
+/// history. Build the history in parent order once every graph is available.
+fn build_commits(
     registry: &mut Registry,
-    decl: &CommitDecl,
-    g_addr: gantz_ca::GraphAddr,
-    commit_ids: &HashMap<Addr, CommitAddr>,
-    known: &mut Vec<CommitAddr>,
-) -> CommitAddr {
-    let parent = resolve_parent(&decl.parent, commit_ids, known);
-    let timestamp = Duration::new(decl.secs, decl.nanos);
-    let mut commit = Commit::new(timestamp, parent, g_addr);
-    // Merge parents resolve like the first parent. `resolve_parent` re-roots
-    // an absent parent, which for an extra parent means dropping it.
-    commit.merge_parents = decl
-        .merge_parents
+    commits: &[CommitDecl],
+    graphs: &HashMap<Addr, GraphAddr>,
+) -> Result<HashMap<Addr, CommitAddr>, FormatError> {
+    let indices: HashMap<_, _> = commits
         .iter()
-        .filter_map(|addr| resolve_parent(&Some(addr.clone()), commit_ids, known))
+        .enumerate()
+        .map(|(i, c)| (&c.id, i))
         .collect();
-    let commit_ca = registry.add_commit(commit);
-    // A declared id may not match the recomputed address. The format keeps
-    // only the head commit per graph, so a dropped parent re-roots the commit
-    // and changes its hash. This is routine and refs recover by name in
-    // `resolve_ref_value`, so it is logged at debug rather than warned.
-    if let Addr::Concrete(hex) = &decl.id {
-        let computed = ContentAddr::from(commit_ca).to_string();
-        if !computed.starts_with(hex.as_str()) {
-            log::debug!(
-                "commit `{hex}` no longer matches its contents (recomputed `{computed}`); \
-                 using the recomputed address",
-            );
+    if indices.len() != commits.len() {
+        return Err(FormatError::malformed("duplicate commit id"));
+    }
+    // A hash prefix can refer to a labelled commit. Its hash is only known
+    // after building it. Prefer declarations with known dependencies, then
+    // file order, even when a child appears before both parents.
+    let mut children = vec![Vec::new(); commits.len()];
+    let mut pending = vec![0; commits.len()];
+    let mut by_hash = vec![false; commits.len()];
+    let mut ready = BTreeSet::new();
+    for (i, decl) in commits.iter().enumerate() {
+        for parent in decl.parent.iter().chain(&decl.merge_parents) {
+            if let Some(&p) = indices.get(parent) {
+                children[p].push(i);
+                pending[i] += 1;
+            } else if matches!(parent, Addr::Concrete(_)) {
+                by_hash[i] = true;
+            }
+        }
+        if pending[i] == 0 {
+            ready.insert((by_hash[i], i));
         }
     }
-    known.push(commit_ca);
-    commit_ca
-}
-
-/// Resolve a commit's declared parent to a present commit. A parent absent from
-/// the document re-roots the commit. This is routine, since the format keeps
-/// only the head commit per graph, so it is logged at debug rather than warned.
-fn resolve_parent(
-    parent: &Option<Addr>,
-    commit_ids: &HashMap<Addr, CommitAddr>,
-    known: &[CommitAddr],
-) -> Option<CommitAddr> {
-    match parent {
-        None => None,
-        Some(addr @ Addr::Label(label)) => match commit_ids.get(addr) {
-            Some(ca) => Some(*ca),
-            None => {
-                log::debug!("commit parent label `{label}` not present; recorded as a root commit");
-                None
+    let mut ids = HashMap::new();
+    while let Some((_, i)) = ready.pop_first() {
+        let decl = &commits[i];
+        let graph = graphs.get(&decl.graph).ok_or_else(|| {
+            FormatError::malformed(format!("commit references missing graph {:?}", decl.graph))
+        })?;
+        // An export may omit parents outside the exported history.
+        let resolve = |addr: &Addr| {
+            let parent = ids.get(addr).copied().or_else(|| match addr {
+                Addr::Label(_) => None,
+                Addr::Concrete(hex) => resolve_prefix(hex, registry.commits().keys().copied()),
+            });
+            if parent.is_none() {
+                log::debug!("omitting missing parent {addr:?} of commit {:?}", decl.id);
             }
-        },
-        Some(Addr::Concrete(hex)) => match resolve_commit(hex, known) {
-            Some(ca) => Some(ca),
-            None => {
-                log::debug!("commit parent `{hex}` not present; recorded as a root commit");
-                None
+            parent
+        };
+        let time = Duration::new(decl.secs, decl.nanos);
+        let mut commit = Commit::new(time, decl.parent.as_ref().and_then(resolve), *graph);
+        commit.merge_parents = decl.merge_parents.iter().filter_map(resolve).collect();
+        let ca = registry.add_commit(commit);
+        if let Addr::Concrete(hex) = &decl.id {
+            if !ca.to_string().starts_with(hex) {
+                log::debug!("commit `{hex}` no longer matches its contents, using `{ca}`");
             }
-        },
+        }
+        ids.insert(decl.id.clone(), ca);
+        for &child in &children[i] {
+            pending[child] -= 1;
+            if pending[child] == 0 {
+                ready.insert((by_hash[child], child));
+            }
+        }
     }
+    if ids.len() != commits.len() {
+        return Err(FormatError::malformed("cycle in commit parents"));
+    }
+    Ok(ids)
 }
 
 /// Map each registry name to the graph id it points at via the names and
@@ -376,7 +364,7 @@ fn resolve_parent(
 fn compute_name_to_graph_id(
     graphs: &[GraphDef],
     name_decls: &[NameDecl],
-    commit_for_graph: &HashMap<Addr, &CommitDecl>,
+    last_commit: &HashMap<&Addr, &Addr>,
     graph_of_commit: &HashMap<Addr, Addr>,
 ) -> HashMap<String, Addr> {
     let mut out = HashMap::new();
@@ -387,7 +375,7 @@ fn compute_name_to_graph_id(
     }
     for def in graphs {
         if let Addr::Label(label) = &def.id {
-            if !commit_for_graph.contains_key(&def.id) {
+            if !last_commit.contains_key(&def.id) {
                 out.entry(label.clone()).or_insert_with(|| def.id.clone());
             }
         }
@@ -395,100 +383,54 @@ fn compute_name_to_graph_id(
     out
 }
 
-/// Topologically order graph ids so that a graph is built after every graph it
-/// references by name. Returns an error on a reference cycle.
-fn topo_order(
-    graphs: &[GraphDef],
-    graphs_by_id: &HashMap<Addr, &GraphDef>,
-    name_to_graph_id: &HashMap<String, Addr>,
-) -> Result<Vec<Addr>, FormatError> {
+/// Build each graph after the graphs it references by name or commit label.
+fn topo_order<'a>(
+    graphs: &'a [GraphDef],
+    dependency: impl Fn(&RefSpec) -> Option<&'a GraphDef>,
+) -> Result<Vec<&'a GraphDef>, FormatError> {
     let mut order = Vec::new();
-    let mut state: HashMap<Addr, u8> = HashMap::new(); // 0 visiting, 1 done
+    let mut finished = HashMap::new();
     for def in graphs {
-        visit(
-            &def.id,
-            graphs_by_id,
-            name_to_graph_id,
-            &mut state,
-            &mut order,
-        )?;
+        visit(def, &dependency, &mut finished, &mut order)?;
     }
     Ok(order)
 }
 
-fn visit(
-    id: &Addr,
-    graphs_by_id: &HashMap<Addr, &GraphDef>,
-    name_to_graph_id: &HashMap<String, Addr>,
-    state: &mut HashMap<Addr, u8>,
-    order: &mut Vec<Addr>,
+fn visit<'a>(
+    def: &'a GraphDef,
+    dependency: &impl Fn(&RefSpec) -> Option<&'a GraphDef>,
+    finished: &mut HashMap<&'a Addr, bool>,
+    order: &mut Vec<&'a GraphDef>,
 ) -> Result<(), FormatError> {
-    match state.get(id) {
-        Some(1) => return Ok(()),
-        Some(0) => {
+    match finished.get(&def.id) {
+        Some(true) => return Ok(()),
+        Some(false) => {
             return Err(FormatError::new(ErrorKind::CycleInRefs(vec![format!(
-                "{id:?}"
+                "{:?}",
+                def.id
             )])));
         }
-        _ => {}
+        None => (),
     }
-    state.insert(id.clone(), 0);
-    if let Some(def) = graphs_by_id.get(id) {
-        for name in referenced_names(&def.body) {
-            if let Some(dep) = name_to_graph_id.get(&name) {
-                if graphs_by_id.contains_key(dep) {
-                    visit(dep, graphs_by_id, name_to_graph_id, state, order)?;
-                }
+    finished.insert(&def.id, false);
+    for node in &def.body.nodes {
+        if let NodeSpec::Ref(reference) = &node.spec {
+            if let Some(dep) = dependency(reference) {
+                visit(dep, dependency, finished, order)?;
             }
         }
     }
-    state.insert(id.clone(), 1);
-    order.push(id.clone());
+    finished.insert(&def.id, true);
+    order.push(def);
     Ok(())
 }
 
-/// All names referenced by `ref` or `fn-ref` within a graph body.
-fn referenced_names(body: &GraphBody) -> Vec<String> {
-    let mut names = Vec::new();
-    for decl in &body.nodes {
-        match &decl.spec {
-            NodeSpec::Ref(r) => names.push(r.name.clone()),
-            NodeSpec::Value(_) => {}
-        }
-    }
-    names
-}
-
-/// Resolve a concrete address to a present commit. The address is full hex or
-/// an unambiguous prefix. A prefix is ambiguous only when it matches two
-/// distinct commits.
-fn resolve_commit(hex: &str, known: &[CommitAddr]) -> Option<CommitAddr> {
-    let mut matches: Vec<CommitAddr> = known
-        .iter()
-        .copied()
-        .filter(|ca| ContentAddr::from(*ca).to_string().starts_with(hex))
-        .collect();
-    matches.sort();
-    matches.dedup();
-    match matches.as_slice() {
-        [only] => Some(*only),
-        _ => None,
-    }
-}
-
-/// Resolve a concrete address to a present graph. The address is full hex or
-/// an unambiguous prefix. A prefix is ambiguous only when it matches two
-/// distinct graphs.
-fn resolve_graph(hex: &str, known: &[GraphAddr]) -> Option<GraphAddr> {
-    let mut matches: Vec<GraphAddr> = known
-        .iter()
-        .copied()
-        .filter(|ga| ContentAddr::from(*ga).to_string().starts_with(hex))
-        .collect();
-    matches.sort();
-    matches.dedup();
-    match matches.as_slice() {
-        [only] => Some(*only),
-        _ => None,
-    }
+/// A prefix can match multiple file ids if their content is identical.
+fn resolve_prefix<A: Copy + Eq + std::fmt::Display>(
+    hex: &str,
+    known: impl Iterator<Item = A>,
+) -> Option<A> {
+    let mut matching = known.filter(|addr| addr.to_string().starts_with(hex));
+    let first = matching.next()?;
+    matching.all(|other| other == first).then_some(first)
 }
