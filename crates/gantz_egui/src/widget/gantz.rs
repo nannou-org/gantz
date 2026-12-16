@@ -977,6 +977,12 @@ impl<'a> Gantz<'a> {
             response: &mut response,
         };
         render_pane(&mut cx, ui, pane);
+        if let Pane::Graph(id) = pane
+            && let Some(head) = cx.state.graphs.panes.get(id)
+            && cx.access.heads().get(cx.focused_head) == Some(head)
+        {
+            panes::graph_shortcuts(&mut cx, ui);
+        }
         response.focused_head = cx.focused_head;
         response
     }

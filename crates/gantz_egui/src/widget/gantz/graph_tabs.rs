@@ -59,6 +59,12 @@ pub(super) fn head_scene<Access>(
         return;
     };
     let immutable = head_immutable(head, cx.gantz.base_immutable, cx.gantz.base_names);
+    // egui_graph checks the same delete keys in every visible scene.
+    let immutable = immutable
+        || (ix != cx.focused_head
+            && ui.input(|i| {
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
+            }));
     let diagnostics = cx.access.diagnostics(head).to_vec();
 
     // Global layout params combined with this head's flow.
@@ -80,10 +86,7 @@ pub(super) fn head_scene<Access>(
         ui.data_mut(|d| d.insert_temp(shown_id, head.clone()));
     }
     let layout_params = layout_config.to_params(head_state.layout_flow);
-    // Disjoint borrows of sibling fields for the scene's context menu and
-    // its select-all shortcut.
     let view_toggles = &mut cx.state.view_toggles;
-    let keymap = &cx.state.keymap;
 
     // The rect positions the overlays.
     let rect = ui.available_rect_before_wrap();
@@ -109,7 +112,6 @@ pub(super) fn head_scene<Access>(
             scene_config,
             immutable,
             cx.gantz.validates_change_tracking(),
-            keymap,
             &diagnostics,
             data.vm,
             ui,

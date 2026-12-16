@@ -266,3 +266,31 @@ fn clicking_a_graph_popout_changes_focus_for_the_next_pane() {
     );
     assert!(!world.is_resource_changed::<crate::GraphCache>());
 }
+
+#[test]
+fn breadcrumb_navigation_uses_the_emitting_tab() {
+    let mut app = app();
+    let [parent, child, other] = ["parent", "parent:child", "other"].map(|s| {
+        let name = s.parse().unwrap();
+        commit_named(&mut app, &name);
+        Head::Branch(name)
+    });
+    let world = app.world_mut();
+    for head in [child, other.clone()] {
+        world.trigger(head::OpenEvent(head));
+        world.flush();
+    }
+    let source = world.resource::<head::HeadTabOrder>()[0];
+    let focused = world.resource::<head::HeadTabOrder>()[1];
+    assert_eq!(world.resource::<head::FocusedHead>().0, Some(focused));
+    let mut queue = CommandQueue::default();
+    crate::dispatch_replace_head(
+        Some(source),
+        DynResponse::new(gantz_egui::ReplaceHead(parent.clone())),
+        &mut Commands::new(&mut queue, world),
+    );
+    queue.apply(world);
+    assert_eq!(world.get::<head::HeadRef>(source).unwrap().0, parent);
+    assert_eq!(world.get::<head::HeadRef>(focused).unwrap().0, other);
+    assert_eq!(world.resource::<head::FocusedHead>().0, Some(source));
+}

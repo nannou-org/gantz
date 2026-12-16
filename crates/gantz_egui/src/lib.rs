@@ -584,9 +584,8 @@ pub struct OpenGraphPane(pub gantz_ca::Head);
 #[derive(Clone, Debug)]
 pub struct OpenHead(pub gantz_ca::Head);
 
-/// Navigate the focused tab to a head in place, rather than opening a new
-/// tab. Used for entering a nested graph and for breadcrumb navigation
-/// between `parent:child` levels.
+/// Navigate the emitting tab in place. An untagged request navigates the
+/// focused tab.
 #[derive(Clone, Debug)]
 pub struct ReplaceHead(pub gantz_ca::Head);
 

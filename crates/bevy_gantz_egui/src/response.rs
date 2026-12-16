@@ -155,11 +155,23 @@ pub(crate) fn dispatch_open_head(_: Option<Entity>, payload: DynResponse, cmds: 
 }
 
 /// Dispatch a [`gantz_egui::ReplaceHead`] payload as a [`head::ReplaceEvent`].
-/// This navigates the focused tab to the target head in place, for example
-/// when entering a nested graph.
-pub(crate) fn dispatch_replace_head(_: Option<Entity>, payload: DynResponse, cmds: &mut Commands) {
+/// A breadcrumb or nested reference belongs to a particular tab. The Graphs
+/// and History panes navigate the focused tab instead.
+pub(crate) fn dispatch_replace_head(
+    source: Option<Entity>,
+    payload: DynResponse,
+    cmds: &mut Commands,
+) {
     let gantz_egui::ReplaceHead(target) = downcast_payload(payload);
-    cmds.trigger(head::ReplaceEvent(target));
+    cmds.queue(move |world: &mut World| {
+        if let Some(entity) = source {
+            if world.get::<head::OpenHead>(entity).is_none() {
+                return;
+            }
+            world.resource_mut::<head::FocusedHead>().0 = Some(entity);
+        }
+        world.trigger(head::ReplaceEvent(target));
+    });
 }
 
 /// Dispatch a [`gantz_egui::ExportHead`] payload as an [`ExportHeadEvent`].
