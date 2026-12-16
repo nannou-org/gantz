@@ -125,11 +125,12 @@ pub enum Command {
     Compile(CompileArgs),
     /// Run one named graph and print the values its log nodes emit.
     ///
-    /// Fires the main! nodes at the graph's root together, or one push
-    /// source with --push. Each log node firing prints its value on one line
-    /// of stdout, in firing order. The graph compiles as the app compiles it.
-    /// Nothing runs after the entry returns, so update!, tick!, audio and
-    /// await do not run.
+    /// Fire the main! nodes at the root together or use --push to fire one
+    /// push source instead. By default, exit when that evaluation returns.
+    /// Each log node prints one line to stdout in firing order.
+    ///
+    /// Use --live to keep the graph running and enable update!, tick!, audio
+    /// and await. In this mode a graph can run without a main! node or --push.
     Run(RunArgs),
     /// Join a collaborative session and mirror its graphs to a directory.
     ///
