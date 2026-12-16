@@ -13,9 +13,7 @@
 use crate::node::graph::Graph;
 use crate::node::{self, Node};
 use crate::visit;
-use gantz_ca::{
-    ContentAddr, DataGraph, Datum, DatumError, GraphAddr, NodeData, Registry, SectionId, datum,
-};
+use gantz_ca::{ContentAddr, DataGraph, Datum, DatumError, GraphAddr, NodeData, Registry, datum};
 use petgraph::visit::EdgeRef;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -209,12 +207,12 @@ where
         _ => return Err(EraseNodeError::NotAMap),
     };
     fields.retain(|(k, _)| k != "type");
-    let (refs, blobs) = node_out_refs(node);
+    let refs = node_out_refs(node);
     let mut node_data = NodeData {
         tag: tag.to_string(),
         data: Datum::Map(fields),
-        refs,
-        blobs,
+        refs: refs.addrs.into_iter().collect(),
+        blobs: refs.blobs.into_iter().collect(),
     };
     node_data.canonicalize();
     Ok(node_data)
@@ -358,27 +356,10 @@ pub fn reify_with<N>(
 /// The absent node lookup stops reference nodes from following their target
 /// into other graphs. This keeps the result direct. The reachability walk
 /// owns the transitive closure.
-fn node_out_refs<N: Node>(node: &N) -> (Vec<ContentAddr>, Vec<(SectionId, ContentAddr)>) {
-    fn no_node(_: &ContentAddr) -> Option<&'static dyn Node> {
-        None
-    }
-    let mut addrs = HashSet::new();
-    let mut blobs = HashSet::new();
-    node::visit(
-        visit::Ctx::new(&no_node, &[], &[]),
-        node,
-        &mut visit::RequiredAddrs { addrs: &mut addrs },
-    );
-    node::visit(
-        visit::Ctx::new(&no_node, &[], &[]),
-        node,
-        &mut visit::RequiredBlobs { blobs: &mut blobs },
-    );
-    let mut refs: Vec<_> = addrs.into_iter().collect();
-    refs.sort();
-    let mut blobs: Vec<_> = blobs.into_iter().collect();
-    blobs.sort();
-    (refs, blobs)
+fn node_out_refs<N: Node>(node: &N) -> visit::RequiredRefs {
+    let mut refs = visit::RequiredRefs::default();
+    node::visit(visit::Ctx::new(&|_| None, &[], &[]), node, &mut refs);
+    refs
 }
 
 #[cfg(test)]
@@ -472,6 +453,62 @@ mod tests {
         let nd = erase(&link(target));
         assert_eq!(nd.tag, "Link");
         assert_eq!(nd.refs, vec![target]);
+    }
+
+    #[test]
+    fn erasure_and_graph_out_refs_each_visit_nested_nodes_once() {
+        use std::cell::Cell;
+
+        #[derive(Serialize)]
+        struct Counted {
+            addr: ContentAddr,
+            child: node::Ref,
+            #[serde(skip)]
+            visits: Cell<usize>,
+        }
+
+        impl Node for Counted {
+            fn expr(&self, _: node::ExprCtx) -> ExprResult {
+                unimplemented!("not compiled in these tests")
+            }
+
+            fn required_addrs(&self) -> Vec<ContentAddr> {
+                vec![self.addr, self.addr]
+            }
+
+            fn required_blobs(&self) -> Vec<(gantz_ca::SectionId, ContentAddr)> {
+                vec![
+                    ("b".into(), self.addr),
+                    ("a".into(), self.addr),
+                    ("b".into(), self.addr),
+                ]
+            }
+
+            fn visit(&self, ctx: visit::Ctx, visitor: &mut dyn node::Visitor) {
+                self.visits.set(self.visits.get() + 1);
+                node::visit(ctx, &self.child, visitor);
+            }
+        }
+
+        let [leaf, child, root] = [1, 2, 3].map(|i| ContentAddr([i; 32]));
+        let mut g = Graph::default();
+        let ix = g.add_node(Counted {
+            addr: root,
+            child: node::Ref::new(child),
+            visits: Cell::new(0),
+        });
+        let erased = erase_node_tagged("Counted", &g[ix]).unwrap();
+        assert_eq!(g[ix].visits.take(), 1);
+        assert_eq!(erased.refs, [child, root]);
+        assert_eq!(erased.blobs, [("a".into(), root), ("b".into(), root)]);
+
+        let mut target = Graph::default();
+        target.add_node(node::Ref::new(leaf));
+        let get_node = |addr: &ContentAddr| (*addr == child).then_some(&target as &dyn Node);
+        let out = crate::graph::out_refs(&get_node, &g);
+        assert_eq!(g[ix].visits.get(), 1);
+        assert_eq!(out.graphs, [leaf, child, root].map(GraphAddr::from));
+        assert_eq!(out.blobs, erased.blobs);
     }
 
     /// A serde that embeds its own `"type"` entry erases to the same data as
