@@ -1,6 +1,6 @@
 use crate::JoinArgs;
-use crate::collab::interrupt_handler;
-use crate::join::{Peer, Stop, now};
+use crate::collab::{interrupt_handler, now};
+use crate::join::{Peer, Stop};
 use gantz_ca as ca;
 use gantz_collab::{
     Access, Command, Event, GossipMsg, Handle, Identity, Infra, Object, ObjectRef, Role,

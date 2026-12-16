@@ -5,16 +5,36 @@
 //! tip converges headlessly. Files are rewritten when names move and read
 //! back when they change on disk. See [`crate::mirror`].
 
+use crate::Conf;
+use crate::collab::{data_dir, now, stop_on_interrupt};
 use crate::mirror::Mirror;
-use crate::{Conf, JoinArgs};
+use clap::Args;
 use gantz_ca as ca;
 use gantz_collab::{Handle, Identity, PeerId, RuntimeConfig, SessionTicket};
 use gantz_collab_sync::{Effect, JoinError, OpenHeads, Sessions};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
+
+#[derive(Args)]
+pub struct JoinArgs {
+    /// The session invite ticket.
+    pub ticket: String,
+    /// The directory to mirror the session into, created if absent. Defaults
+    /// to a directory named after the session under the app data directory.
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+    /// The peer identity file: 32 secret key bytes, created if absent. Gives
+    /// the peer a stable id across runs. Without it the identity is new
+    /// each run.
+    #[arg(long, value_name = "FILE")]
+    pub identity: Option<PathBuf>,
+    /// A self-hosted relay URL instead of the default infrastructure.
+    #[arg(long, value_name = "URL")]
+    pub relay: Option<String>,
+}
 
 /// How often runtime events are drained.
 const TICK: Duration = Duration::from_millis(50);
@@ -184,7 +204,7 @@ impl Peer {
                         }
                         edited |= !applied.is_empty();
                     }
-                    Err(e) => warn!("{}", crate::parse_diagnostic(&label, &e)),
+                    Err(e) => warn!("{}", crate::cmd::parse_diagnostic(&label, &e)),
                 }
             }
             if edited {
@@ -256,7 +276,7 @@ pub fn run(args: JoinArgs, conf: &Conf) -> i32 {
             return 2;
         }
     };
-    let interrupted = match crate::collab::stop_on_interrupt(&peer.handle) {
+    let interrupted = match stop_on_interrupt(&peer.handle) {
         Ok(interrupted) => interrupted,
         Err(e) => {
             eprintln!("{e}");
@@ -278,9 +298,8 @@ pub fn run(args: JoinArgs, conf: &Conf) -> i32 {
 /// then `sessions/<name>-<session>`. Joining the same session again lands
 /// in the same directory, and sessions sharing a graph name do not collide.
 fn default_dir(conf: &Conf, ticket: &SessionTicket) -> Option<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", conf.org, conf.app)?;
     let session = format!("{}-{}", ticket.name, ticket.session);
-    Some(dirs.data_dir().join("sessions").join(session))
+    Some(data_dir(conf, "sessions")?.join(session))
 }
 
 /// The identity at `path`, created there when the file is absent. With no
@@ -307,11 +326,4 @@ fn identity(path: Option<&Path>) -> std::io::Result<Identity> {
         }
         Err(e) => Err(std::io::Error::other(format!("{}: {e}", path.display()))),
     }
-}
-
-/// The current time as a registry timestamp.
-pub(crate) fn now() -> ca::Timestamp {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
 }

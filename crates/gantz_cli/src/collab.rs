@@ -1,8 +1,11 @@
 //! Common helpers for the headless collaboration commands.
 
+use crate::Conf;
 use gantz_collab::Handle;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 use tracing::info;
 
 /// Close the command channel on Ctrl-C. The runtime closes its event channel
@@ -28,4 +31,16 @@ pub(crate) fn interrupt_handler(handle: &Handle) -> (Arc<AtomicBool>, impl Fn() 
         }
     };
     (interrupted, handler)
+}
+
+pub(crate) fn data_dir(conf: &Conf, subdir: &str) -> Option<PathBuf> {
+    let dirs = directories::ProjectDirs::from("", conf.org, conf.app)?;
+    Some(dirs.data_dir().join(subdir))
+}
+
+/// The current time as a registry timestamp.
+pub(crate) fn now() -> gantz_ca::Timestamp {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
 }
