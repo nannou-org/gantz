@@ -80,16 +80,21 @@ pub(crate) fn poll_collab_events(
                 name,
                 graph,
                 data,
-            } => inbox.receive(action::InboundAction {
-                session,
-                origin,
-                seq,
-                timestamp,
-                name,
-                graph,
-                data,
-                received: web_time::Instant::now(),
-            }),
+            } => {
+                if !sessions.sessions.contains_key(&session) {
+                    continue;
+                }
+                inbox.receive(action::InboundAction {
+                    session,
+                    origin,
+                    seq,
+                    timestamp,
+                    name,
+                    graph,
+                    data,
+                    received: web_time::Instant::now(),
+                });
+            }
             Effect::Moved { .. }
             | Effect::Joined { .. }
             | Effect::PeerUp { .. }

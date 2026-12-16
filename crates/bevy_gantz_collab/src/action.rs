@@ -21,7 +21,7 @@
 //! final drag value always ships on the trailing edge. Evals bypass the
 //! limit. Every click ships.
 
-use crate::{CollabIdentity, CollabRuntime, CollabSessions, SessionRef};
+use crate::{CollabIdentity, CollabRuntime, CollabSessions, LeaveSessionEvent, SessionRef};
 use bevy_ecs::prelude::*;
 use bevy_gantz::head;
 use bevy_gantz::reg::Registry;
@@ -235,6 +235,22 @@ pub(crate) fn dispatch_eval_entry(
     cmds.trigger(CaptureEval { head, entrypoint });
 }
 
+/// Drop retries and per-path state on explicit leave. A temporary loss of
+/// peers keeps the session and its ordering information intact.
+pub(crate) fn forget_session_actions(
+    trigger: On<LeaveSessionEvent>,
+    mut inbox: ResMut<ActionInbox>,
+    mut outbox: ResMut<ActionOutbox>,
+) {
+    let id = trigger.event().session;
+    inbox.queue.retain(|action| action.session != id);
+    inbox.last_applied.retain(|(s, ..), _| *s != id);
+    outbox.pending.retain(|(s, ..), _| *s != id);
+    outbox.last_sent.retain(|(s, ..), _| *s != id);
+    outbox.evals.retain(|(s, ..)| *s != id);
+    outbox.seq.remove(&id);
+}
+
 // Capture observers
 
 /// Resolve the session and scoped name a captured head belongs to.
@@ -345,10 +361,9 @@ pub fn broadcast_actions(
     };
     let origin = identity.0.peer_id();
 
-    // Drop entries for sessions that have ended.
+    // A capture can race the deferred removal of a SessionRef.
     let live = |s: &SessionId| sessions.sessions.contains_key(s);
     outbox.pending.retain(|(s, ..), _| live(s));
-    outbox.last_sent.retain(|(s, ..), _| live(s));
     outbox.evals.retain(|(s, ..)| live(s));
 
     // The anchor is the committed graph addr the action was issued against.
@@ -740,6 +755,59 @@ mod tests {
             ))
             .id();
         (world, head, session, name)
+    }
+
+    fn inbound(session: SessionId) -> InboundAction {
+        InboundAction {
+            session,
+            origin: PeerId([1; 32]),
+            seq: 1,
+            timestamp: 42,
+            name: "jam".parse().unwrap(),
+            graph: ca::graph_addr(&ca::DataGraph::default()),
+            data: vec![],
+            received: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn leave_forgets_only_the_departing_session() {
+        let mut world = World::new();
+        world.init_resource::<ActionInbox>();
+        world.init_resource::<ActionOutbox>();
+        world.add_observer(forget_session_actions);
+        let leaving = SessionId::generate();
+        let staying = SessionId::generate();
+        let name: ca::Name = "jam".parse().unwrap();
+        let key = |session| (session, name.clone(), vec![0]);
+        for session in [leaving, staying] {
+            let mut inbox = world.resource_mut::<ActionInbox>();
+            let action = inbound(session);
+            inbox
+                .last_applied
+                .insert(key(session), (action.timestamp, action.origin));
+            inbox.receive(action);
+            let mut outbox = world.resource_mut::<ActionOutbox>();
+            outbox.seq.insert(session, 7);
+            outbox.last_sent.insert(key(session), Instant::now());
+            outbox.pending.insert(key(session), PendingWrite::default());
+            outbox.evals.push((session, name.clone(), vec![]));
+        }
+
+        world.trigger(LeaveSessionEvent { session: leaving });
+        let inbox = world.resource::<ActionInbox>();
+        assert_eq!(inbox.queue.len(), 1);
+        assert_eq!(inbox.queue[0].session, staying);
+        assert_eq!(
+            inbox.last_applied.keys().collect::<Vec<_>>(),
+            [&key(staying)]
+        );
+        let outbox = world.resource::<ActionOutbox>();
+        assert_eq!(outbox.seq, HashMap::from([(staying, 7)]));
+        assert_eq!(outbox.last_sent.keys().collect::<Vec<_>>(), [&key(staying)]);
+        assert_eq!(outbox.pending.keys().collect::<Vec<_>>(), [&key(staying)]);
+        assert_eq!(outbox.evals.len(), 1);
+        assert_eq!(outbox.evals[0].0, staying);
     }
 
     fn push_entrypoint(path: &[node::Id]) -> Entrypoint {
