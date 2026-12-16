@@ -8,25 +8,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use tracing::info;
 
-/// Close the command channel on Ctrl-C. The runtime closes its event channel
-/// after it has disconnected the peers.
-pub(crate) fn stop_on_interrupt(handle: &Handle) -> Result<Arc<AtomicBool>, String> {
-    let (interrupted, handler) = interrupt_handler(handle);
+pub(crate) enum Shutdown<'a> {
+    /// Let the caller finish sending commands for the current tick.
+    AfterTick,
+    /// Close commands to wake a caller blocked on runtime events.
+    WakeReceiver(&'a Handle),
+}
+
+pub(crate) fn stop_on_interrupt(shutdown: Shutdown<'_>) -> Result<Arc<AtomicBool>, String> {
+    let (interrupted, handler) = interrupt_handler(shutdown);
     ctrlc::set_handler(handler).map_err(|e| format!("cannot handle interrupts: {e}"))?;
     Ok(interrupted)
 }
 
-pub(crate) fn interrupt_handler(handle: &Handle) -> (Arc<AtomicBool>, impl Fn() + use<>) {
+pub(crate) fn interrupt_handler(shutdown: Shutdown<'_>) -> (Arc<AtomicBool>, impl Fn() + use<>) {
     let interrupted = Arc::new(AtomicBool::new(false));
-    let on_interrupt = Arc::clone(&interrupted);
-    // The process-wide handler must not keep a failed command running.
-    let cmds = handle.cmds.downgrade();
+    // The process-wide handler outlives the command that installed it.
+    let active = Arc::downgrade(&interrupted);
+    let wake = match shutdown {
+        Shutdown::AfterTick => None,
+        Shutdown::WakeReceiver(handle) => Some(handle.cmds.downgrade()),
+    };
     let handler = move || {
-        if on_interrupt.swap(true, Ordering::Relaxed) {
+        let Some(interrupted) = active.upgrade() else {
+            return;
+        };
+        if interrupted.swap(true, Ordering::Relaxed) {
             std::process::exit(130);
         }
         info!("stopping. Interrupt again to exit at once");
-        if let Some(cmds) = cmds.upgrade() {
+        if let Some(cmds) = wake.as_ref().and_then(|cmds| cmds.upgrade()) {
             cmds.close();
         }
     };

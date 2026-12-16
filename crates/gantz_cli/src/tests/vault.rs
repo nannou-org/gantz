@@ -1,3 +1,4 @@
+use crate::collab::{Shutdown, interrupt_handler};
 use crate::vault::{CONFIG_KEY, Dir, TicketServer, Vault, remove_old_ticket, request_ticket};
 use bevy_pkv::PkvStore;
 use gantz_ca as ca;
@@ -122,6 +123,22 @@ fn step_until(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn interrupt_closes_commands_only_while_serving() {
+    let (cmds, commands) = async_channel::unbounded();
+    let (_tx, events) = async_channel::unbounded();
+    let handle = Handle { cmds, events };
+    let (finished, stale) = interrupt_handler(Shutdown::WakeReceiver(&handle));
+    drop(finished);
+    stale();
+    assert!(!commands.is_closed());
+
+    let (interrupted, interrupt) = interrupt_handler(Shutdown::WakeReceiver(&handle));
+    interrupt();
+    assert!(commands.is_closed());
+    assert!(interrupted.load(std::sync::atomic::Ordering::Relaxed));
 }
 
 #[test]

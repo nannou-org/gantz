@@ -152,6 +152,11 @@ pub enum Command {
 const DEFAULT_LOG_FILTER: &str = "warn,gantz_cli=info,iroh::net_report=error";
 
 /// Run a subcommand and return the process exit code.
+///
+/// `join` and `vault serve` install a process-wide Ctrl-C handler that
+/// cannot be removed. Run only one of these commands per process and exit
+/// on return. On Unix this replaces any existing handlers for SIGINT,
+/// SIGTERM and SIGHUP.
 pub fn run(command: Command, conf: &Conf) -> i32 {
     init_logs(&command);
     match command {

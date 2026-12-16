@@ -30,7 +30,7 @@
 //! cut off the paired devices. Update gantz to open such a vault.
 
 use crate::Conf;
-use crate::collab::{data_dir, now, stop_on_interrupt};
+use crate::collab::{Shutdown, data_dir, now, stop_on_interrupt};
 use bevy_pkv::PkvStore;
 use clap::{Args, Subcommand};
 use gantz_ca as ca;
@@ -272,7 +272,7 @@ impl Vault {
     /// devices see at once that the vault is offline. A second interrupt
     /// exits without waiting for that.
     pub fn serve(mut self) -> Result<(), String> {
-        let interrupted = stop_on_interrupt(&self.handle)?;
+        let interrupted = stop_on_interrupt(Shutdown::WakeReceiver(&self.handle))?;
         while let Ok(event) = self.handle.events.recv_blocking() {
             self.handle(event)?;
         }

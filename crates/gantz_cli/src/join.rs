@@ -6,7 +6,7 @@
 //! back when they change on disk. See [`crate::mirror`].
 
 use crate::Conf;
-use crate::collab::{data_dir, now, stop_on_interrupt};
+use crate::collab::{Shutdown, data_dir, now, stop_on_interrupt};
 use crate::mirror::Mirror;
 use clap::Args;
 use gantz_ca as ca;
@@ -112,10 +112,13 @@ impl Peer {
         })
     }
 
-    /// Stop polling files on interrupt and wait for the runtime to disconnect.
+    /// Finish announcing edits from the current tick before disconnecting.
     pub fn drive(&mut self, interrupted: &AtomicBool) -> Result<(), Stop> {
         let mut next_poll = Instant::now();
-        while !self.handle.events.is_closed() && !interrupted.load(Ordering::Relaxed) {
+        while !interrupted.load(Ordering::Relaxed) {
+            if self.handle.events.is_closed() {
+                return Err(Stop::RuntimeGone);
+            }
             let tick = Instant::now();
             let poll_files = tick >= next_poll;
             if poll_files {
@@ -124,9 +127,7 @@ impl Peer {
             self.step(now(), poll_files)?;
             std::thread::sleep(TICK);
         }
-        if !interrupted.load(Ordering::Relaxed) {
-            return Err(Stop::RuntimeGone);
-        }
+        self.handle.cmds.close();
         while self.handle.events.recv_blocking().is_ok() {}
         info!("stopped");
         Ok(())
@@ -276,7 +277,7 @@ pub fn run(args: JoinArgs, conf: &Conf) -> i32 {
             return 2;
         }
     };
-    let interrupted = match stop_on_interrupt(&peer.handle) {
+    let interrupted = match stop_on_interrupt(Shutdown::AfterTick) {
         Ok(interrupted) => interrupted,
         Err(e) => {
             eprintln!("{e}");

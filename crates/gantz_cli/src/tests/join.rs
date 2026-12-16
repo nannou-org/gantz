@@ -1,5 +1,5 @@
 use crate::JoinArgs;
-use crate::collab::{interrupt_handler, now};
+use crate::collab::{Shutdown, interrupt_handler, now};
 use crate::join::{Peer, Stop};
 use gantz_ca as ca;
 use gantz_collab::{
@@ -58,14 +58,26 @@ fn invalid_ticket_exits_before_creating_files() {
 }
 
 #[test]
-fn interrupt_closes_commands_and_drains_events() {
+fn interrupt_allows_the_last_announcement_before_draining_events() {
     let (mut peer, fake) = fake_peer();
-    let (interrupted, interrupt) = interrupt_handler(&fake.handle);
+    let (interrupted, interrupt) = interrupt_handler(Shutdown::AfterTick);
     assert!(matches!(fake.commands.try_recv(), Ok(Command::Register(_))));
-    assert!(matches!(fake.commands.try_recv(), Ok(Command::Join(t)) if t.name == "jam"));
-    assert!(!fake.commands.is_closed());
+    let Command::Join(ticket) = fake.commands.try_recv().unwrap() else {
+        panic!("expected the join command");
+    };
+    assert_eq!(ticket.name, "jam");
     interrupt();
-    assert!(fake.commands.is_closed());
+    fake.handle
+        .cmds
+        .try_send(Command::Broadcast {
+            session: ticket.session,
+            msg: GossipMsg::Tips {
+                origin: gantz_collab::PeerId([1; 32]),
+                seq: 1,
+                changed: vec![],
+            },
+        })
+        .unwrap();
     fake.events
         .try_send(Event::Ready {
             peer: gantz_collab::PeerId([1; 32]),
@@ -73,13 +85,18 @@ fn interrupt_closes_commands_and_drains_events() {
         .unwrap();
     drop(fake.events);
     peer.drive(&interrupted).unwrap();
+    assert!(fake.commands.is_closed());
+    assert!(matches!(
+        fake.commands.try_recv(),
+        Ok(Command::Broadcast { .. })
+    ));
     assert!(fake.handle.events.is_empty());
 }
 
 #[test]
 fn losing_the_runtime_without_an_interrupt_is_an_error() {
     let (mut peer, fake) = fake_peer();
-    let (interrupted, _interrupt) = interrupt_handler(&fake.handle);
+    let (interrupted, _interrupt) = interrupt_handler(Shutdown::AfterTick);
     drop(fake.events);
     assert!(matches!(peer.drive(&interrupted), Err(Stop::RuntimeGone)));
 }
