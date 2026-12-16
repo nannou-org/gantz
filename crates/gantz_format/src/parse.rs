@@ -774,6 +774,25 @@ mod ref_ext_tests {
     use super::*;
     use crate::sugar::CoreSugar;
 
+    #[test]
+    fn ref_ext_reserved_keys_round_trip() {
+        let text = r#"(graph g (x (ref target #:ext
+            (("if" 1) ("begin" 2) ("let" 3) ("quote" 4) ("lambda" 5) (if-enabled 6)))))"#;
+        let doc = parse(text, &CoreSugar).unwrap();
+        let written = crate::writer::write_document(&doc, &CoreSugar);
+        assert!(written.contains("(if-enabled 6)"));
+        let reloaded = parse(&written, &CoreSugar).unwrap();
+        let NodeSpec::Ref(r) = &reloaded.graphs[0].body.nodes[0].spec else {
+            panic!("expected ref");
+        };
+        let expected = ["if", "begin", "let", "quote", "lambda", "if-enabled"]
+            .into_iter()
+            .zip(1..)
+            .map(|(key, n)| (key.to_string(), Datum::I64(n)))
+            .collect();
+        assert_eq!(r.ext, Some(Datum::Map(expected)));
+    }
+
     /// A ref's `#:ext` datum-map tail parses, writes and re-parses
     /// structurally intact, and stays absent when a ref carries none.
     #[test]

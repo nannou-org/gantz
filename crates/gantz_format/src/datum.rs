@@ -8,6 +8,7 @@
 use crate::sexpr::{self, list_args, quote, span_src};
 pub use gantz_core::datum::{Datum, node_datum};
 use steel::parser::ast::{Atom, ExprKind};
+use steel::parser::lexer::TokenStream;
 use steel::parser::tokens::TokenType;
 
 /// Render a [`Datum`] as a reader-valid Steel datum.
@@ -150,16 +151,19 @@ fn ratio_datum(text: &str) -> Option<Datum> {
 /// Render a symbol as `'name`, or as `'"name"` when the name does not read
 /// back as one identifier.
 fn symbol_text(name: &str) -> String {
-    let ident = match sexpr::read(name).as_deref() {
-        Ok([ExprKind::Atom(a)]) => {
-            matches!(&a.syn.ty, TokenType::Identifier(s) if s.resolve() == name)
-        }
-        _ => false,
-    };
-    match ident {
-        true => format!("'{name}"),
-        false => format!("'{}", quote(name)),
+    if is_identifier(name) {
+        format!("'{name}")
+    } else {
+        format!("'{}", quote(name))
     }
+}
+
+fn is_identifier(name: &str) -> bool {
+    let mut tokens = TokenStream::new(name, false, None);
+    let Some(Ok(token)) = tokens.next() else {
+        return false;
+    };
+    matches!(token.ty, TokenType::Identifier(s) if s.resolve() == name) && tokens.next().is_none()
 }
 
 /// Render a float with a decimal point or exponent, so it never reads back as
@@ -189,12 +193,10 @@ fn char_text(c: char) -> String {
 /// A map key is rendered as a bare symbol when it is identifier-safe, as struct
 /// field names are. Otherwise it is a quoted string.
 fn key_text(k: &str) -> String {
-    let safe = !k.is_empty()
+    let safe = k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && k.chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && k.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && is_identifier(k);
     if safe { k.to_string() } else { quote(k) }
 }
 
