@@ -295,11 +295,13 @@ fn apply_join_snapshot(
     heads: Vec<(ca::Name, ca::CommitAddr)>,
     objects: Objects,
 ) {
-    let decoded = decode(objects);
-    if let Some(error) = decoded.errors.first() {
-        log::error!("join: rejected snapshot: {error}");
-        return;
-    }
+    let decoded = match decode_join(objects.objects) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            log::error!("join: rejected snapshot: {error}");
+            return;
+        }
+    };
     let mut staged = ca::sync::Staged::new();
     for (addr, commit) in decoded.commits {
         staged.insert_commit_grandfathered(addr, commit);
@@ -576,48 +578,61 @@ impl std::fmt::Display for Rejected {
     }
 }
 
-/// Skip malformed section entries. Record graph errors so a join can
-/// reject the snapshot and a live fetch can request missing graphs again.
+/// Reject the snapshot at the first malformed graph.
+pub(crate) fn decode_join(objects: impl IntoIterator<Item = Object>) -> Result<Decoded, String> {
+    let mut decoded = Decoded::default();
+    for object in objects {
+        decode_object(&mut decoded, object)?;
+    }
+    Ok(decoded)
+}
+
+/// Keep decoding after a graph error. A live fetch can request missing graphs again.
 pub(crate) fn decode(objects: Objects) -> Decoded {
     let mut decoded = Decoded::default();
     for object in objects.objects {
-        match object {
-            Object::Commit(addr, wire) => decoded.commits.push((addr, wire.into())),
-            Object::Graph(addr, blob) => match proto::decode_graph(&blob) {
-                Ok(graph) => decoded.graphs.push((addr, graph)),
-                Err(e) => {
-                    let error = format!("undecodable graph {addr}: {e}");
-                    log::warn!("collab: {error}");
-                    decoded.errors.push(error);
-                }
-            },
-            Object::Blob {
-                section,
-                liveness,
-                addr,
-                bytes,
-            } => decoded
-                .blobs
-                .push((section, liveness, addr, ca::Bytes::from(bytes))),
-            Object::Section {
+        if let Err(error) = decode_object(&mut decoded, object) {
+            log::warn!("collab: {error}");
+            decoded.errors.push(error);
+        }
+    }
+    decoded
+}
+
+fn decode_object(decoded: &mut Decoded, object: Object) -> Result<(), String> {
+    match object {
+        Object::Commit(addr, wire) => decoded.commits.push((addr, wire.into())),
+        Object::Graph(addr, blob) => {
+            let graph =
+                proto::decode_graph(&blob).map_err(|e| format!("undecodable graph {addr}: {e}"))?;
+            decoded.graphs.push((addr, graph));
+        }
+        Object::Blob {
+            section,
+            liveness,
+            addr,
+            bytes,
+        } => decoded
+            .blobs
+            .push((section, liveness, addr, ca::Bytes::from(bytes))),
+        Object::Section {
+            id,
+            policy,
+            liveness,
+            key,
+            value,
+        } => match proto::decode_value(&value) {
+            Ok(value) => decoded.sections.push(SectionEntry {
                 id,
                 policy,
                 liveness,
                 key,
                 value,
-            } => match proto::decode_value(&value) {
-                Ok(value) => decoded.sections.push(SectionEntry {
-                    id,
-                    policy,
-                    liveness,
-                    key,
-                    value,
-                }),
-                Err(e) => log::warn!("collab: undecodable section entry: {e}"),
-            },
-        }
+            }),
+            Err(e) => log::warn!("collab: undecodable section entry: {e}"),
+        },
     }
-    decoded
+    Ok(())
 }
 
 /// Stage decoded content strictly. Commits the registry already holds are

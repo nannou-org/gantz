@@ -327,6 +327,25 @@ fn invalid_content_rejects_the_entire_snapshot() {
 }
 
 #[test]
+fn malformed_graph_stops_join_decoding_but_fetch_keeps_going() {
+    let valid = graph(&[1]);
+    let addr = ca::graph_addr(&valid);
+    let objects = vec![
+        Object::Graph(ca::graph_addr(&graph(&[2])), Vec::new()),
+        Object::Graph(ca::graph_addr(&graph(&[3])), Vec::new()),
+        Object::Graph(addr, proto::encode_graph(&valid)),
+    ];
+    let mut snapshot = objects.iter().cloned();
+    assert!(inbound::decode_join(&mut snapshot).is_err());
+    assert_eq!(snapshot.len(), 2);
+
+    let fetched = inbound::decode(Objects { objects });
+    assert_eq!(fetched.errors.len(), 2);
+    assert_eq!(fetched.graphs.len(), 1);
+    assert_eq!(fetched.graphs[0].0, addr);
+}
+
+#[test]
 fn join_accepts_pruned_commits_and_skips_malformed_metadata() {
     let fake = fake();
     let mut sessions = Sessions::default();
