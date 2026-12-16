@@ -125,11 +125,20 @@ fn removing_a_name_keeps_its_open_head() {
 }
 
 #[test]
-fn a_new_graph_opens() {
+fn a_new_graph_opens_with_its_graph_cached() {
     let mut app = app();
     assert!(open_heads(&mut app).is_empty());
     dispatch(&mut app, gantz_egui::NewGraph);
-    assert_eq!(open_heads(&mut app).len(), 1);
+    let heads = open_heads(&mut app);
+    assert_eq!(heads.len(), 1);
+    let world = app.world();
+    let commit = world.resource::<Registry>().head_commit(&heads[0]).unwrap();
+    assert!(
+        world
+            .resource::<crate::GraphCache>()
+            .get(&commit.graph)
+            .is_some()
+    );
 }
 
 #[test]
@@ -147,4 +156,147 @@ fn settings_changes_reach_their_resources() {
     assert!(!app.world().resource::<bevy_gantz::ValidateCommitted>().0);
     dispatch(&mut app, gantz_egui::ValidateChangeTracking(true));
     assert!(app.world().resource::<bevy_gantz::ValidateCommitted>().0);
+}
+
+#[test]
+fn clicking_a_graph_popout_changes_focus_for_the_next_pane() {
+    // Click both the empty graph hint and the uncovered scene below it.
+    for offset in [240.0, 320.0] {
+        check_popout_focus(bevy_egui::egui::pos2(offset, offset));
+    }
+}
+
+fn check_popout_focus(pos: bevy_egui::egui::Pos2) {
+    use crate::RegisterResponseExt;
+    use bevy_ecs::system::RunSystemOnce;
+    use bevy_egui::egui;
+    use gantz_egui::widget::{ExtPane, ExtPaneCtx, Pane};
+
+    struct Probe(&'static str);
+
+    #[derive(Default, Resource)]
+    struct Seen(Vec<(Entity, &'static str)>);
+
+    impl ExtPane for Probe {
+        fn key(&self) -> &str {
+            self.0
+        }
+
+        fn title(&self) -> &str {
+            self.0
+        }
+
+        fn ui(&mut self, _: ExtPaneCtx, _: &mut egui::Ui) -> gantz_egui::Responses {
+            let mut responses = gantz_egui::Responses::default();
+            responses.push(None, self.0);
+            responses
+        }
+    }
+
+    let mut app = app();
+    app.init_resource::<Seen>()
+        .register_head_response::<&'static str>()
+        .add_observer(
+            |event: On<crate::ForHead<&'static str>>, mut seen: ResMut<Seen>| {
+                seen.0.push((event.head, event.data));
+            },
+        );
+    for (key, graph) in [("before", "left"), ("after", "right")] {
+        let name = graph.parse().unwrap();
+        commit_named(&mut app, &name);
+        let world = app.world_mut();
+        world.trigger(head::OpenEvent(Head::Branch(name)));
+        world.flush();
+        world
+            .resource_mut::<crate::ExtPanes>()
+            .0
+            .push(Box::new(Probe(key)));
+    }
+    super::refresh_app_cache(&mut app);
+    let world = app.world_mut();
+    let left = world.resource::<head::HeadTabOrder>()[0];
+    let right = world.resource::<head::HeadTabOrder>()[1];
+    assert_eq!(world.resource::<head::FocusedHead>().0, Some(right));
+    world
+        .non_send_mut::<head::HeadVms>()
+        .0
+        .insert(left, steel::steel_vm::engine::Engine::new_base());
+    let pane = world
+        .resource_mut::<crate::GuiState>()
+        .graphs
+        .open_pane(Head::Branch("left".parse().unwrap()));
+    world.clear_trackers();
+    world
+        .run_system_once(move |mut pass: crate::gui::GuiPass| {
+            let graph = egui::Context::default();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            let begin = |event| {
+                graph.begin_pass(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(480.0, 480.0),
+                    )),
+                    events: vec![event],
+                    ..Default::default()
+                })
+            };
+            let window = (graph.clone(), Some(Pane::Graph(pane)));
+            for event in [egui::Event::PointerMoved(pos), button(true)] {
+                begin(event);
+                crate::gui::render_windows(&mut pass, [window.clone()]);
+                let _ = graph.end_pass();
+            }
+            // The probes report the focused head on either side of the click.
+            begin(button(false));
+            let [before, after] = ["before", "after"].map(|key| {
+                let ctx = egui::Context::default();
+                ctx.begin_pass(Default::default());
+                (ctx, Some(Pane::Ext(key.into())))
+            });
+            let windows = [before, window, after];
+            crate::gui::render_windows(&mut pass, windows.clone());
+            for (ctx, _) in windows {
+                let _ = ctx.end_pass();
+            }
+        })
+        .unwrap();
+    assert_eq!(world.resource::<head::FocusedHead>().0, Some(left));
+    assert_eq!(
+        world.resource::<Seen>().0,
+        [(right, "before"), (left, "after")]
+    );
+    assert!(!world.is_resource_changed::<crate::GraphCache>());
+}
+
+#[test]
+fn breadcrumb_navigation_uses_the_emitting_tab() {
+    let mut app = app();
+    let [parent, child, other] = ["parent", "parent:child", "other"].map(|s| {
+        let name = s.parse().unwrap();
+        commit_named(&mut app, &name);
+        Head::Branch(name)
+    });
+    let world = app.world_mut();
+    for head in [child, other.clone()] {
+        world.trigger(head::OpenEvent(head));
+        world.flush();
+    }
+    let source = world.resource::<head::HeadTabOrder>()[0];
+    let focused = world.resource::<head::HeadTabOrder>()[1];
+    assert_eq!(world.resource::<head::FocusedHead>().0, Some(focused));
+    let mut queue = CommandQueue::default();
+    crate::dispatch_replace_head(
+        Some(source),
+        DynResponse::new(gantz_egui::ReplaceHead(parent.clone())),
+        &mut Commands::new(&mut queue, world),
+    );
+    queue.apply(world);
+    assert_eq!(world.get::<head::HeadRef>(source).unwrap().0, parent);
+    assert_eq!(world.get::<head::HeadRef>(focused).unwrap().0, other);
+    assert_eq!(world.resource::<head::FocusedHead>().0, Some(source));
 }

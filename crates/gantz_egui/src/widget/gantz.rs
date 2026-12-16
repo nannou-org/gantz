@@ -617,11 +617,14 @@ impl<'a> Gantz<'a> {
         chrome::set_bounds(ui.ctx(), tree_area, widget_area);
         let grounds = ui.painter().add(egui::Shape::Noop);
         let tree_ui = egui::UiBuilder::new().max_rect(tree_area);
+        panes::graph_shortcuts(&mut behaviour.cx, ui);
         ui.scope_builder(tree_ui, |ui| tree.ui(&mut behaviour, ui));
         if let Some(reserved) = reserved {
             corner::release(&mut tree, reserved);
         }
 
+        // The host supplied one VM capture at the start of this pass.
+        let capture_head = focused_head;
         let focused_head = behaviour.cx.focused_head;
         let actions = std::mem::take(&mut behaviour.actions);
         let focus = behaviour.focus;
@@ -677,6 +680,7 @@ impl<'a> Gantz<'a> {
             vm: self
                 .perf_vm
                 .as_deref()
+                .filter(|_| capture_head == focused_head)
                 .map(status::vm_recent)
                 .unwrap_or_default(),
             problems,
@@ -859,7 +863,11 @@ impl<'a> Gantz<'a> {
         // tree. Under `HostNative` the host draws them as OS windows instead.
         if self.pane_window_mode == PaneWindowMode::EguiWindow {
             for pane in &mut windowed {
-                let title = pane_title(&self, &*access, &state.graphs, focused_head, pane);
+                let title_head = match pane {
+                    Pane::VmPerf => capture_head,
+                    _ => response.focused_head,
+                };
+                let title = pane_title(&self, &*access, &state.graphs, title_head, pane);
                 let mut open = true;
                 let min = pane_min_size(pane);
                 egui::Window::new(title)
@@ -874,10 +882,11 @@ impl<'a> Gantz<'a> {
                                 gantz: &mut self,
                                 state: &mut *state,
                                 access: &mut *access,
-                                focused_head,
+                                focused_head: response.focused_head,
                                 response: &mut response,
                             };
                             render_pane(&mut cx, ui, pane);
+                            response.focused_head = cx.focused_head;
                         });
                     });
                 if !open {
@@ -906,7 +915,7 @@ impl<'a> Gantz<'a> {
             .iter()
             .map(|pane| WindowedPane {
                 pane: pane.clone(),
-                title: pane_title(&self, &*access, &state.graphs, focused_head, pane),
+                title: pane_title(&self, &*access, &state.graphs, response.focused_head, pane),
             })
             .collect();
 
@@ -975,7 +984,21 @@ impl<'a> Gantz<'a> {
             focused_head,
             response: &mut response,
         };
+        let shortcuts = match pane {
+            Pane::GraphScene => true,
+            Pane::Graph(id) => cx
+                .state
+                .graphs
+                .panes
+                .get(id)
+                .is_some_and(|head| cx.access.heads().get(cx.focused_head) == Some(head)),
+            _ => false,
+        };
+        if shortcuts {
+            panes::graph_shortcuts(&mut cx, ui);
+        }
         render_pane(&mut cx, ui, pane);
+        response.focused_head = cx.focused_head;
         response
     }
 }

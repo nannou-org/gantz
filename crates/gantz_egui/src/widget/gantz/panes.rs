@@ -358,63 +358,6 @@ where
 
         let head_state = state.open_heads.entry(fh.clone()).or_default();
 
-        // Command keyboard shortcuts, sourced from the keymap.
-        if !ui.ctx().egui_wants_keyboard_input() {
-            let keymap = &state.keymap;
-            // Copy is always allowed.
-            if keymap.consume(ui, Action::Copy) {
-                let nodes = head_state.scene.interaction.selection.nodes.clone();
-                gantz_response
-                    .responses
-                    .push(Some(fh.clone()), CopyNodes(nodes));
-            }
-            if keymap.consume(ui, Action::NewGraph) {
-                gantz_response.responses.push(None, crate::NewGraph);
-            }
-            // Paste, undo, redo are gated by immutable.
-            if !focused_immutable {
-                // Detect paste from an `Event::Paste` or the Paste
-                // shortcut. eframe and web send `Event::Paste`.
-                // bevy_egui desktop sends `Event::Text` instead.
-                let paste_text = ui.input(|i| {
-                    i.events.iter().find_map(|e| match e {
-                        egui::Event::Paste(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                });
-                if paste_text.is_some() || keymap.consume(ui, Action::Paste) {
-                    let paste = Paste {
-                        text: paste_text,
-                        pos: crate::PastePos::Offset(egui::vec2(20.0, 20.0)),
-                    };
-                    gantz_response.responses.push(Some(fh.clone()), paste);
-                }
-                // Redo before Undo. `consume_shortcut` matches
-                // modifiers logically, so `Cmd+Z` also matches a
-                // `Cmd+Shift+Z` event. Check and consume the more
-                // specific binding first.
-                if keymap.consume(ui, Action::Redo) {
-                    gantz_response.responses.push(Some(fh.clone()), Redo);
-                }
-                if keymap.consume(ui, Action::Undo) {
-                    gantz_response.responses.push(Some(fh.clone()), Undo);
-                }
-                // Cut copies the selection, then removes it.
-                if keymap.consume(ui, Action::Cut) {
-                    let nodes = head_state.scene.interaction.selection.nodes.clone();
-                    gantz_response
-                        .responses
-                        .push(Some(fh.clone()), CutNodes(nodes));
-                }
-                if keymap.consume(ui, Action::Duplicate) {
-                    let nodes = head_state.scene.interaction.selection.nodes.clone();
-                    gantz_response
-                        .responses
-                        .push(Some(fh.clone()), DuplicateNodes(nodes));
-                }
-            }
-        }
-
         // Skip node palette when immutable.
         if !focused_immutable {
             let editing_name = match &fh {
@@ -460,6 +403,72 @@ where
                 }
                 None => {}
             }
+        }
+    }
+}
+
+/// Run once per window, even when several graphs share its keyboard input.
+pub(super) fn graph_shortcuts<Access: HeadAccess>(cx: &mut PaneCtx<'_, '_, Access>, ui: &egui::Ui) {
+    if ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+    let Some(fh) = cx.access.heads().get(cx.focused_head).cloned() else {
+        return;
+    };
+    let focused_immutable = head_immutable(&fh, cx.gantz.base_immutable, cx.gantz.base_names);
+    let head_state = cx.state.open_heads.entry(fh.clone()).or_default();
+    let keymap = &cx.state.keymap;
+    let responses = &mut cx.response.responses;
+    if keymap.consume(ui, Action::SelectAll) {
+        cx.access.with_head_mut(&fh, |data| {
+            let selection = &mut head_state.scene.interaction.selection;
+            selection.nodes = data.graph.node_indices().collect();
+            selection.edges.clear();
+        });
+    }
+    if keymap.consume(ui, Action::Copy) {
+        let nodes = head_state.scene.interaction.selection.nodes.clone();
+        responses.push(Some(fh.clone()), CopyNodes(nodes));
+    }
+    if keymap.consume(ui, Action::NewGraph) {
+        responses.push(None, crate::NewGraph);
+    }
+    // Paste, undo, redo are gated by immutable.
+    if !focused_immutable {
+        // Detect paste from an `Event::Paste` or the Paste
+        // shortcut. eframe and web send `Event::Paste`.
+        // bevy_egui desktop sends `Event::Text` instead.
+        let paste_text = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Paste(s) => Some(s.clone()),
+                _ => None,
+            })
+        });
+        if paste_text.is_some() || keymap.consume(ui, Action::Paste) {
+            let paste = Paste {
+                text: paste_text,
+                pos: crate::PastePos::Offset(egui::vec2(20.0, 20.0)),
+            };
+            responses.push(Some(fh.clone()), paste);
+        }
+        // Redo before Undo. `consume_shortcut` matches
+        // modifiers logically, so `Cmd+Z` also matches a
+        // `Cmd+Shift+Z` event. Check and consume the more
+        // specific binding first.
+        if keymap.consume(ui, Action::Redo) {
+            responses.push(Some(fh.clone()), Redo);
+        }
+        if keymap.consume(ui, Action::Undo) {
+            responses.push(Some(fh.clone()), Undo);
+        }
+        // Cut copies the selection, then removes it.
+        if keymap.consume(ui, Action::Cut) {
+            let nodes = head_state.scene.interaction.selection.nodes.clone();
+            responses.push(Some(fh.clone()), CutNodes(nodes));
+        }
+        if keymap.consume(ui, Action::Duplicate) {
+            let nodes = head_state.scene.interaction.selection.nodes.clone();
+            responses.push(Some(fh.clone()), DuplicateNodes(nodes));
         }
     }
 }
@@ -1529,20 +1538,10 @@ pub(super) fn graph_scene(
     scene_config: SceneConfig,
     immutable: bool,
     validate_change_tracking: bool,
-    keymap: &Keymap,
     diagnostics: &[gantz_core::Diagnostic],
     vm: &mut Engine,
     ui: &mut egui::Ui,
 ) -> Option<graph_scene::GraphSceneResponse> {
-    // Select-all replaces the selection with every node. Handled here rather
-    // than the outer command block because this is where the graph is in
-    // scope. Gated like other command shortcuts so it does not fire while
-    // typing.
-    if !ui.ctx().egui_wants_keyboard_input() && keymap.consume(ui, Action::SelectAll) {
-        head_state.scene.interaction.selection.nodes = graph.node_indices().collect();
-        head_state.scene.interaction.selection.edges.clear();
-    }
-
     // Seed the node layout the first time this graph is shown, and centre the
     // camera on it at zoom 1. Without an explicit camera the scene would fall
     // back to egui's fit-to-bounds, zooming out to frame every node. A freshly
@@ -1937,6 +1936,104 @@ mod tests {
     }
 
     #[test]
+    fn select_all_and_cut_use_the_same_graph() {
+        use crate::widget::{Gantz, GantzState};
+        use egui::{Key, Modifiers};
+
+        struct Open {
+            heads: [gantz_ca::Head; 2],
+            graphs: [gantz_ca::DataGraph; 2],
+            vm: Engine,
+        }
+        impl HeadAccess for Open {
+            fn heads(&self) -> &[gantz_ca::Head] {
+                &self.heads
+            }
+            fn with_head_mut<R>(
+                &mut self,
+                head: &gantz_ca::Head,
+                f: impl FnOnce(crate::HeadDataMut<'_>) -> R,
+            ) -> Option<R> {
+                let ix = self.heads.iter().position(|h| h == head)?;
+                Some(f(crate::HeadDataMut {
+                    graph: &mut self.graphs[ix],
+                    vm: &mut self.vm,
+                    view: &mut Default::default(),
+                    instances: &mut Default::default(),
+                }))
+            }
+        }
+        let parts = EnvParts::new();
+        let env = parts.env();
+        let mut open = Open {
+            heads: ["main", "other"].map(|s| gantz_ca::Head::Branch(s.parse().unwrap())),
+            graphs: [two_exprs(), two_exprs()],
+            vm: Engine::new_base(),
+        };
+        let ctx = egui::Context::default();
+        let mut state = GantzState::default();
+        let [main, other] = open.heads.clone();
+        let id = state.graphs.open_pane(other.clone());
+        let modifiers = Modifiers::COMMAND;
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        for mut pane in [Pane::GraphScene, Pane::Graph(id)] {
+            state.open_heads.clear();
+            let mut cuts = vec![];
+            for key in [Key::A, Key::X] {
+                let input = egui::RawInput {
+                    modifiers,
+                    events: vec![press(key)],
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let names = Default::default();
+                    let mut res = Gantz::new(&env, &names)
+                        .render_windowed_pane(&mut state, 1, &mut open, &mut pane, ui);
+                    cuts.extend(res.responses.take::<CutNodes>());
+                });
+            }
+            assert_eq!(cuts.len(), 1);
+            assert_eq!(cuts[0].0.as_ref(), Some(&other));
+            assert_eq!(cuts[0].1.0, open.graphs[1].node_indices().collect());
+            assert!(
+                state.open_heads.get(&main).is_none_or(|h| h
+                    .scene
+                    .interaction
+                    .selection
+                    .nodes
+                    .is_empty())
+            );
+        }
+
+        // Both events can arrive between two frames. The scene reads Delete
+        // while drawing the nodes.
+        state.open_heads.clear();
+        let input = egui::RawInput {
+            modifiers,
+            events: vec![press(Key::A), press(Key::Delete)],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            let names = Default::default();
+            Gantz::new(&env, &names).render_windowed_pane(
+                &mut state,
+                1,
+                &mut open,
+                &mut Pane::Graph(id),
+                ui,
+            );
+        });
+        assert_eq!(open.graphs[1].node_count(), 0);
+        assert_eq!(open.graphs[0].node_count(), 2);
+    }
+
+    #[test]
     fn the_scene_role_scan_respects_the_scene_codec() {
         let parts = EnvParts::new();
         let env = parts.env();
@@ -1967,7 +2064,6 @@ mod tests {
         let mut head_state = OpenHeadState::default();
         let mut view_toggles = ViewToggles::default();
         let mut head_view = gantz_edit::SceneView::default();
-        let keymap = Keymap::default();
         let ctx = egui::Context::default();
         let id = egui::Id::new("scene");
         let commit = |b| gantz_ca::Head::Commit(gantz_ca::ContentAddr::from([b; 32]).into());
@@ -1990,7 +2086,6 @@ mod tests {
                     Default::default(),
                     false,
                     false,
-                    &keymap,
                     &[],
                     &mut vm,
                     ui,

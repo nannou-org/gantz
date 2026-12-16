@@ -67,6 +67,11 @@ impl<'q, 'w, 's> HeadAccess<'q, 'w, 's> {
         }
     }
 
+    /// Keep the head identities from the widget pass for response dispatch.
+    pub(crate) fn into_head_entities(self) -> HashMap<ca::Head, Entity> {
+        self.head_to_entity
+    }
+
     /// Iterate over all heads mutably, for post-GUI updates.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = OpenHeadViewsItem<'_, '_>> + '_ {
         self.query.iter_mut()

@@ -19,6 +19,7 @@ pub(crate) fn poll_collab_events(
     mut inbox: ResMut<action::ActionInbox>,
     mut registry: ResMut<Registry>,
     codec: Res<bevy_gantz_egui::NodeCodecRes>,
+    mut cache: ResMut<bevy_gantz_egui::GraphCache>,
     mut vault_state: ResMut<VaultLinkState>,
     open: Query<
         (Entity, &head::HeadRef, Option<&bevy_gantz_egui::GraphView>),
@@ -36,7 +37,12 @@ pub(crate) fn poll_collab_events(
             ca::Head::Commit(_) => None,
         })
         .collect();
+    let graph_count = registry.graphs().len();
     let effects = gantz_collab_sync::poll(&mut sessions.0, &mut registry.0, handle, &open_heads);
+    // A fetch can add graphs even when no head moves.
+    if registry.graphs().len() != graph_count {
+        bevy_gantz_egui::refresh_cache(&registry, &mut cache, &codec.0);
+    }
     let vault = sessions.vault.as_ref().map(|link| link.id);
     crate::vault::track_newer_data(&mut vault_state, &registry, &codec.0, vault, &effects);
     for effect in effects {

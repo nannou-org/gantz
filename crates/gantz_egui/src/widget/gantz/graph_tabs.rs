@@ -59,6 +59,12 @@ pub(super) fn head_scene<Access>(
         return;
     };
     let immutable = head_immutable(head, cx.gantz.base_immutable, cx.gantz.base_names);
+    // egui_graph checks the same delete keys in every visible scene.
+    let immutable = immutable
+        || (ix != cx.focused_head
+            && ui.input(|i| {
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
+            }));
     let diagnostics = cx.access.diagnostics(head).to_vec();
 
     // Global layout params combined with this head's flow.
@@ -80,10 +86,7 @@ pub(super) fn head_scene<Access>(
         ui.data_mut(|d| d.insert_temp(shown_id, head.clone()));
     }
     let layout_params = layout_config.to_params(head_state.layout_flow);
-    // Disjoint borrows of sibling fields for the scene's context menu and
-    // its select-all shortcut.
     let view_toggles = &mut cx.state.view_toggles;
-    let keymap = &cx.state.keymap;
 
     // The rect positions the overlays.
     let rect = ui.available_rect_before_wrap();
@@ -109,7 +112,6 @@ pub(super) fn head_scene<Access>(
             scene_config,
             immutable,
             cx.gantz.validates_change_tracking(),
-            keymap,
             &diagnostics,
             data.vm,
             ui,
@@ -151,7 +153,10 @@ pub(super) fn head_scene<Access>(
         _ => false,
     };
     if empty && !awaiting {
-        empty_hint(ui, rect, cx.state.view_toggles.patch_only);
+        let hint = empty_hint(ui, rect, cx.state.view_toggles.patch_only);
+        if hint.contains_pointer() && ui.input(|i| i.pointer.primary_clicked()) {
+            cx.focused_head = ix;
+        }
     }
 
     // While a join is still connecting or has failed, the graph is only a
@@ -485,9 +490,8 @@ fn paint_peer_pointers(
 /// A quiet hint over an empty graph in `rect`: the outline mark, and the keys
 /// that add a node and that show or hide the panes. Each key sits left of the
 /// centre line and its meaning right of it.
-fn empty_hint(ui: &mut egui::Ui, rect: egui::Rect, patch_only: bool) {
-    // egui_graph draws the scene in a sublayer of this pane's layer, so the
-    // hint takes a later sublayer. Windows over the pane still cover it.
+fn empty_hint(ui: &mut egui::Ui, rect: egui::Rect, patch_only: bool) -> egui::Response {
+    // This sublayer covers the scene. A click here never reaches egui_graph.
     let parent = ui.layer_id();
     let layer = egui::LayerId::new(parent.order, ui.id().with("empty_hint"));
     ui.ctx().set_sublayer(parent, layer);
@@ -529,7 +533,8 @@ fn empty_hint(ui: &mut egui::Ui, rect: egui::Rect, patch_only: bool) {
             ui.scope_builder(text_ui, |ui| ui.weak(text));
             y += row;
         }
-    });
+    })
+    .response
 }
 
 /// Dim a joining session's still-empty scene with its sync progress, or the

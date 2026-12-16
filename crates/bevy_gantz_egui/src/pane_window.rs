@@ -12,24 +12,19 @@
 //! against the live pop-out entities and spawns or despawns windows to match.
 //! Closing a window re-docks its pane. A windowed pane is rendered with the
 //! same widget inputs and response handling as a docked one, through
-//! `handle_gantz_response`, so behaviour is identical either way.
+//! `gui::render_windows`.
 //!
 //! Native only. On web the widget draws popped-out panes as in-canvas
 //! `egui::Window`s instead.
 
-use crate::gui::{GantzInputs, show_gantz};
-use crate::{
-    GuiState, HeadAccess, HostNativePaneWindows, OpenHeadViews, ResponseDispatchers,
-    WindowedPanesRequested, handle_gantz_response, head,
-};
+use crate::gui::{GuiPass, render_windows};
+use crate::{GuiState, HostNativePaneWindows, WindowedPanesRequested};
 use bevy_app::prelude::*;
 use bevy_camera::{Camera2d, RenderTarget};
 use bevy_ecs::prelude::*;
-use bevy_egui::{EguiContext, EguiContexts, EguiMultipassSchedule, EguiPreUpdateSet, egui};
+use bevy_egui::{EguiContext, EguiContexts, EguiMultipassSchedule, EguiPreUpdateSet};
 use bevy_window::{PresentMode, PrimaryWindow, Window, WindowCloseRequested, WindowRef};
-use gantz_ca as ca;
 use gantz_egui::widget::Pane;
-use std::collections::HashMap;
 
 /// Marker on a pop-out `Window` entity.
 #[derive(Component)]
@@ -142,89 +137,15 @@ fn reconcile_windowed_panes(
 /// so a windowed pane behaves like a docked one.
 fn render_windowed_panes(
     mut popouts: Query<(&mut EguiContext, &PopoutView), Without<EguiMultipassSchedule>>,
-    mut gui_state: ResMut<GuiState>,
-    mut vms: NonSendMut<head::HeadVms>,
-    tab_order: Res<head::HeadTabOrder>,
-    mut focused: ResMut<head::FocusedHead>,
-    mut heads_query: Query<OpenHeadViews, With<head::OpenHead>>,
-    mut inputs: GantzInputs,
-    dispatchers: Res<ResponseDispatchers>,
-    mut cmds: Commands,
+    mut pass: GuiPass,
 ) {
-    // Collect each window's context and pane up front. The context is a cheap
-    // Arc clone. This releases the `popouts` borrow before the head and
-    // registry resources are borrowed.
-    let targets: Vec<(egui::Context, Pane)> = popouts
-        .iter_mut()
-        .map(|(mut ctx, view)| (ctx.get_mut().clone(), view.pane.clone()))
-        .collect();
-    if targets.is_empty() {
+    if popouts.is_empty() {
         return;
     }
-
-    let focused_ix = (**focused)
-        .and_then(|e| tab_order.iter().position(|&x| x == e))
-        .unwrap_or(0);
-
-    // Map heads to entities for response dispatch. Heads are stable across
-    // the loop, since open and close events applied via `cmds` flush after
-    // this system.
-    let head_to_entity: HashMap<ca::Head, Entity> = tab_order
-        .iter()
-        .filter_map(|&e| {
-            let data = heads_query.get(e).ok()?;
-            Some(((**data.core.head_ref).clone(), e))
-        })
-        .collect();
-
-    for (ctx, mut pane) in targets {
-        // A background `Ui` spanning the window, as `update` builds for the
-        // primary context.
-        let panel_id = egui::Id::new((ctx.viewport_id(), "gantz-windowed-pane-panel"));
-        let mut panel_ui = egui::Ui::new(
-            ctx.clone(),
-            panel_id,
-            egui::UiBuilder::new()
-                .layer_id(egui::LayerId::background())
-                .max_rect(ctx.content_rect()),
-        );
-        panel_ui.set_clip_rect(ctx.content_rect());
-
-        // Render the pane into a `CentralPanel` filling the window, using the
-        // regular pane frame. Scoped so the query borrows release before
-        // `handle_gantz_response`.
-        let mut response = {
-            let mut access = HeadAccess::new(&tab_order, &mut heads_query, &mut vms);
-            egui::CentralPanel::default()
-                .show_inside(&mut panel_ui, |ui| {
-                    let state = &mut gui_state.0;
-                    let pane = Some(&mut pane);
-                    show_gantz(
-                        &mut inputs,
-                        **focused,
-                        state,
-                        focused_ix,
-                        &mut access,
-                        pane,
-                        ui,
-                    )
-                })
-                .inner
-        };
-
-        handle_gantz_response(
-            &mut response,
-            &tab_order,
-            &mut focused,
-            &mut heads_query,
-            &mut inputs.registry,
-            &mut inputs.cache,
-            &inputs.codec,
-            &head_to_entity,
-            &dispatchers,
-            &mut cmds,
-        );
-    }
+    let windows = popouts
+        .iter_mut()
+        .map(|(mut ctx, view)| (ctx.get_mut().clone(), Some(view.pane.clone())));
+    render_windows(&mut pass, windows);
 }
 
 /// When a pop-out window is closed, re-dock its pane and despawn its camera.
