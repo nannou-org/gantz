@@ -161,15 +161,27 @@ fn parse_ref_spec(func: bool, rest: &[ExprKind], src: &str) -> Result<NodeSpec, 
     let mut ext = None;
     let mut args = rest[1..].iter();
     while let Some(a) = args.next() {
-        if as_keyword(a).as_deref() == Some("sync") {
-            sync = true;
-        } else if as_keyword(a).as_deref() == Some("ext") {
-            // `#:ext` takes the following datum-map expr as its payload.
-            ext = args.next().map(|payload| datum_from_expr(payload, src));
-        } else if let Some(s) = as_string(a) {
-            addr = Some(Addr::Concrete(s));
-        } else if let Some(s) = as_symbol(a) {
-            addr = Some(Addr::Label(s));
+        match as_keyword(a).as_deref() {
+            Some("sync") if !sync => sync = true,
+            Some("ext") if ext.is_none() => {
+                let missing =
+                    || err_at(a, src, ErrorKind::Malformed("#:ext requires a map".into()));
+                let payload = args.next().ok_or_else(missing)?;
+                let entries = list_args(payload).ok_or_else(missing)?;
+                let value = datum_from_expr(payload, src);
+                if !matches!(&value, Datum::Map(fields) if fields.len() == entries.len()) {
+                    return Err(missing());
+                }
+                ext = Some(value);
+            }
+            None if addr.is_none() => addr = Some(parse_addr(a, src)?),
+            _ => {
+                return Err(err_at(
+                    a,
+                    src,
+                    ErrorKind::Malformed("unexpected reference argument".into()),
+                ));
+            }
         }
     }
     Ok(NodeSpec::Ref(RefSpec {
@@ -249,11 +261,23 @@ fn parse_endpoint(e: &ExprKind, src: &str) -> Result<Endpoint, FormatError> {
             ErrorKind::Malformed("endpoint name must be a symbol".into()),
         )
     })?;
-    let port = args
-        .get(1)
-        .map(|p| int_field(p, src))
-        .transpose()?
-        .unwrap_or(0) as u16;
+    let port = match &args[1..] {
+        [] => 0,
+        [p] => u16::try_from(int_field(p, src)?).map_err(|_| {
+            err_at(
+                p,
+                src,
+                ErrorKind::Malformed("port must be in 0..=65535".into()),
+            )
+        })?,
+        _ => {
+            return Err(err_at(
+                e,
+                src,
+                ErrorKind::Malformed("expected one port number".into()),
+            ));
+        }
+    };
     Ok(Endpoint { node, port })
 }
 
@@ -590,6 +614,43 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_reference_arguments_at_their_source() {
+        for args in [
+            "#:unknown",
+            "42",
+            "#:ext",
+            "#:ext #:sync",
+            "#:ext (oops)",
+            "old new",
+            "#:ext () #:ext ()",
+            "#:sync #:sync",
+        ] {
+            for kind in ["ref", "fn-ref"] {
+                let text = format!("(graph g\n  (x ({kind} target {args})))");
+                let err = parse(&text, &CoreSugar).unwrap_err();
+                assert!(
+                    matches!(err.kind, ErrorKind::Malformed(_) | ErrorKind::BadAddr(_)),
+                    "{text}"
+                );
+                assert_eq!(err.line, Some(2));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_ports_that_would_wrap() {
+        for endpoint in ["(x -1)", "(x 65536)", "(x 1 2)"] {
+            let text = format!("(graph g\n  (-> {endpoint} y))");
+            let err = parse(&text, &CoreSugar).unwrap_err();
+            assert!(matches!(err.kind, ErrorKind::Malformed(_)));
+            assert_eq!(err.line, Some(2));
+        }
+        let doc = parse("(graph g (-> x (y 65535)))", &CoreSugar).unwrap();
+        let conn = &doc.graphs[0].body.conns[0];
+        assert_eq!((conn.from.port, conn.to.port), (0, u16::MAX));
+    }
+
+    #[test]
     fn preserves_unrecognized_forms() {
         let text = "(graph mul (m (expr 1)))\n(layout mul (m 1 2))";
         let doc = parse(text, &CoreSugar).expect("parse");
@@ -712,6 +773,25 @@ mod tests {
 mod ref_ext_tests {
     use super::*;
     use crate::sugar::CoreSugar;
+
+    #[test]
+    fn ref_ext_reserved_keys_round_trip() {
+        let text = r#"(graph g (x (ref target #:ext
+            (("if" 1) ("begin" 2) ("let" 3) ("quote" 4) ("lambda" 5) (if-enabled 6)))))"#;
+        let doc = parse(text, &CoreSugar).unwrap();
+        let written = crate::writer::write_document(&doc, &CoreSugar);
+        assert!(written.contains("(if-enabled 6)"));
+        let reloaded = parse(&written, &CoreSugar).unwrap();
+        let NodeSpec::Ref(r) = &reloaded.graphs[0].body.nodes[0].spec else {
+            panic!("expected ref");
+        };
+        let expected = ["if", "begin", "let", "quote", "lambda", "if-enabled"]
+            .into_iter()
+            .zip(1..)
+            .map(|(key, n)| (key.to_string(), Datum::I64(n)))
+            .collect();
+        assert_eq!(r.ext, Some(Datum::Map(expected)));
+    }
 
     /// A ref's `#:ext` datum-map tail parses, writes and re-parses
     /// structurally intact, and stays absent when a ref carries none.
