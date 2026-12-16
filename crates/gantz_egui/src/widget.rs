@@ -150,9 +150,6 @@ pub(crate) fn format_local_time(system_time: std::time::SystemTime) -> String {
     format_local(system_time, "[hour]:[minute]:[second]")
 }
 
-/// A log row's message galley, wrapped at `width` when `wrap` is set, else on
-/// one line cut with an ellipsis at `width`. A count above one is prefixed as
-/// a dim `×count`.
 /// The width that a log table in `ui` lays its columns out across. See
 /// [`message_width`].
 pub(crate) fn table_width(ui: &egui::Ui) -> f32 {
@@ -171,6 +168,8 @@ pub(crate) fn message_width(table_width: f32, widths: &[f32], spacing: f32) -> f
     (table_width - others).max(MESSAGE_MIN_WIDTH)
 }
 
+/// Lay out a log message at `width`. Wrap it or truncate it with an ellipsis.
+/// Prefix repeated messages with a dim `×count`.
 pub(crate) fn message_galley(
     painter: &egui::Painter,
     font: &egui::FontId,
