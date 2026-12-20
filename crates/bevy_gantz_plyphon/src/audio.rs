@@ -45,6 +45,16 @@ pub(super) struct DspEngine {
     clock_offset: std::sync::Arc<AtomicU64>,
 }
 
+/// State moved into the audio callback.
+struct Output {
+    world: World,
+    channels: usize,
+    scratch: Box<[f32]>,
+    monitor: Monitor,
+    #[cfg(not(target_arch = "wasm32"))]
+    sample_rate: f64,
+}
+
 /// What the audio callback measures for the main thread, shared with it.
 #[derive(Clone)]
 struct Monitor {
@@ -96,6 +106,23 @@ impl DspEngine {
 
     pub(super) fn load(&self) -> f32 {
         f32::from_bits(self.monitor.load.load(Ordering::Relaxed))
+    }
+}
+
+impl Output {
+    fn new(world: World, options: &Options) -> Self {
+        let channels = options.output_channels;
+        Self {
+            world,
+            channels,
+            scratch: vec![0.0; options.block_size * channels].into_boxed_slice(),
+            monitor: Monitor {
+                load: std::sync::Arc::new(AtomicU32::new(0.0f32.to_bits())),
+                peaks: (0..channels).map(|_| AtomicU32::new(0)).collect(),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            sample_rate: options.sample_rate,
+        }
     }
 }
 
@@ -183,6 +210,9 @@ pub(super) fn build_dsp_engine(
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
     let channels = config.channels as usize;
+    if channels == 0 {
+        return None;
+    }
     let sample_rate = config.sample_rate as f64;
 
     let options = Options {
@@ -207,19 +237,15 @@ pub(super) fn build_dsp_engine(
     // race the first callback because the worklet's async setup only runs once
     // this synchronous startup code returns to the JS event loop.
     let clock_offset = std::sync::Arc::new(AtomicU64::new(epoch.now_secs().to_bits()));
-    let monitor = Monitor {
-        load: std::sync::Arc::new(AtomicU32::new(0.0f32.to_bits())),
-        peaks: (0..channels).map(|_| AtomicU32::new(0)).collect(),
-    };
+    let output = Output::new(world, &options);
+    let monitor = output.monitor.clone();
     let stream = build_stream(
         &device,
         config,
-        channels,
         sample_format,
-        world,
+        output,
         epoch,
         clock_offset.clone(),
-        monitor.clone(),
     )?;
     stream.play().ok()?;
 
@@ -239,45 +265,18 @@ pub(super) fn build_dsp_engine(
 }
 
 /// Build the output stream, dispatching on the device's native sample format.
-/// `world` is moved onto the audio thread and pulled once per callback.
 fn build_stream(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    channels: usize,
     format: cpal::SampleFormat,
-    world: World,
+    output: Output,
     epoch: EvalEpoch,
     clock_offset: std::sync::Arc<AtomicU64>,
-    monitor: Monitor,
 ) -> Option<cpal::Stream> {
     match format {
-        cpal::SampleFormat::F32 => build_typed::<f32>(
-            device,
-            config,
-            channels,
-            world,
-            epoch,
-            clock_offset,
-            monitor,
-        ),
-        cpal::SampleFormat::I16 => build_typed::<i16>(
-            device,
-            config,
-            channels,
-            world,
-            epoch,
-            clock_offset,
-            monitor,
-        ),
-        cpal::SampleFormat::U16 => build_typed::<u16>(
-            device,
-            config,
-            channels,
-            world,
-            epoch,
-            clock_offset,
-            monitor,
-        ),
+        cpal::SampleFormat::F32 => build_typed::<f32>(device, config, output, epoch, clock_offset),
+        cpal::SampleFormat::I16 => build_typed::<i16>(device, config, output, epoch, clock_offset),
+        cpal::SampleFormat::U16 => build_typed::<u16>(device, config, output, epoch, clock_offset),
         other => {
             log::error!("bevy_gantz_plyphon: unsupported sample format {other:?}");
             None
@@ -290,67 +289,85 @@ fn build_stream(
 fn build_typed<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    channels: usize,
-    mut world: World,
+    mut output: Output,
     epoch: EvalEpoch,
     clock_offset: std::sync::Arc<AtomicU64>,
-    monitor: Monitor,
 ) -> Option<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
-    // Reused interleaved `f32` scratch. The engine writes it, then it is
-    // converted to `T`.
-    let mut scratch: Vec<f32> = Vec::new();
-    let sample_rate = f64::from(config.sample_rate);
     device
         .build_output_stream(
             config,
-            move |output: &mut [T], info: &cpal::OutputCallbackInfo| {
-                scratch.clear();
-                scratch.resize(output.len(), 0.0);
+            move |samples: &mut [T], info: &cpal::OutputCallbackInfo| {
                 // Anchor the engine clock to the time this buffer is heard, on the
                 // shared monotonic epoch. Scheduled control updates carry epoch
                 // times, so they resolve to the right sample even as the audio
                 // clock drifts against the epoch.
                 #[cfg(not(target_arch = "wasm32"))]
-                {
-                    // The epoch is readable on the audio thread, so heard-time is
-                    // now plus the callback-to-playback latency.
+                let buffer_time = {
                     let _ = &clock_offset;
                     let ts = info.timestamp();
                     let ahead = ts.playback.duration_since(ts.callback).as_secs_f64();
-                    let buffer_time = osc(epoch.now_secs() + ahead);
-                    let start = Instant::now();
-                    world.fill_at(&mut scratch, channels, buffer_time);
-                    let frames = output.len() / channels.max(1);
-                    record_load(&monitor.load, start.elapsed(), frames, sample_rate);
-                }
+                    osc(epoch.now_secs() + ahead)
+                };
                 #[cfg(target_arch = "wasm32")]
-                {
+                let buffer_time = {
                     // No epoch clock here. An `AudioWorkletGlobalScope` has no
                     // `performance`. cpal stamps the callback with times on the
                     // `AudioContext.currentTime` timeline instead, so heard-time
                     // is the playback instant shifted onto the epoch by the
                     // main-thread-refreshed `clock_offset`.
-                    let _ = (&epoch, sample_rate);
+                    let _ = &epoch;
                     let playback_secs = info
                         .timestamp()
                         .playback
                         .duration_since(cpal::StreamInstant::ZERO)
                         .as_secs_f64();
                     let offset = f64::from_bits(clock_offset.load(Ordering::Relaxed));
-                    world.fill_at(&mut scratch, channels, osc(playback_secs + offset));
-                }
-                record_peaks(&monitor.peaks, &scratch, channels);
-                for (o, s) in output.iter_mut().zip(scratch.iter()) {
-                    *o = T::from_sample(*s);
-                }
+                    osc(playback_secs + offset)
+                };
+                fill_output(&mut output, samples, buffer_time);
             },
             |err| log::error!("bevy_gantz_plyphon: audio stream error: {err}"),
             None,
         )
         .ok()
+}
+
+/// Render any callback length through one interleaved control block of scratch.
+fn fill_output<T>(output: &mut Output, samples: &mut [T], buffer_time: u64)
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = output.channels;
+    let frames = samples.len() / channels;
+    let (samples, tail) = samples.split_at_mut(frames * channels);
+    tail.fill(T::EQUILIBRIUM);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut busy = Duration::ZERO;
+    for (i, chunk) in samples.chunks_mut(output.scratch.len()).enumerate() {
+        let scratch = &mut output.scratch[..chunk.len()];
+        #[cfg(not(target_arch = "wasm32"))]
+        let start = Instant::now();
+        // Resync the engine clock once per callback. Later blocks advance it
+        // from the same playback instant at the drift-corrected rate.
+        if i == 0 {
+            output.world.fill_at(scratch, channels, buffer_time);
+        } else {
+            output.world.fill(scratch, channels);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            busy += start.elapsed();
+        }
+        record_peaks(&output.monitor.peaks, scratch, channels);
+        for (sample, &value) in chunk.iter_mut().zip(scratch.iter()) {
+            *sample = T::from_sample(value);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    record_load(&output.monitor.load, busy, frames, output.sample_rate);
 }
 
 /// Fold the time `busy` that filling `frames` frames at `sample_rate` took
