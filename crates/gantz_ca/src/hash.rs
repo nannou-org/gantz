@@ -175,7 +175,62 @@ impl CaHash for crate::ContentAddr {
 
 #[cfg(test)]
 mod tests {
-    use crate::content_addr;
+    use crate::{CaHash, content_addr};
+
+    struct Cache;
+
+    #[test]
+    fn derive_only_bounds_type_parameters_in_hashed_fields() {
+        type Tag = u8;
+
+        #[derive(CaHash)]
+        #[cahash("record")]
+        struct Record<T, U> {
+            tag: Tag,
+            #[cahash(skip)]
+            _cache: T,
+            data: Option<[U; 2]>,
+        }
+
+        let record = Record {
+            tag: 3,
+            _cache: Cache,
+            data: Some([5u8, 8]),
+        };
+        assert_eq!(
+            content_addr(&record),
+            content_addr(b"record\x03\x01\x05\x08")
+        );
+    }
+
+    #[test]
+    fn derive_hashes_variant_tags_and_unskipped_fields_in_order() {
+        mod types {
+            pub type T = u8;
+        }
+
+        #[derive(CaHash)]
+        enum Event<T, U> {
+            Empty,
+            Single(#[cahash(skip)] T, U),
+            Pair {
+                left: types::T,
+                #[cahash(skip)]
+                _cache: T,
+                right: u8,
+            },
+        }
+
+        type E = Event<Cache, u8>;
+        assert_eq!(content_addr(&E::Empty), content_addr(&[0u8]));
+        assert_eq!(content_addr(&E::Single(Cache, 7)), content_addr(&[1u8, 7]));
+        let pair = E::Pair {
+            left: 2,
+            _cache: Cache,
+            right: 9,
+        };
+        assert_eq!(content_addr(&pair), content_addr(&[2u8, 2, 9]));
+    }
 
     /// The `[T; N]` impl must stream `[u8; N]` byte-for-byte the same as the
     /// slice impl.
