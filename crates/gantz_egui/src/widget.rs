@@ -1,5 +1,12 @@
 //! A collection of useful widgets for gantz.
+use crate::{
+    Env, NodeCtx,
+    action::StateWrite,
+    node::{DynNode, Id, NodeCodec, NodeInstances, RefExtUi},
+};
+use gantz_ca::DataGraph;
 use std::collections::VecDeque;
+use steel::steel_vm::engine::Engine;
 use time::{OffsetDateTime, UtcOffset, format_description};
 
 pub use buffered_edit::{BufferedEditResponse, buffered_edit};
@@ -67,6 +74,79 @@ pub mod tab;
 pub mod toast;
 #[cfg(feature = "tracing")]
 pub mod trace_view;
+
+/// The node contexts in one pane share a port scan and a VM write buffer.
+struct NodePass<'a> {
+    env: &'a Env<'a>,
+    codec: &'a NodeCodec,
+    instances: &'a mut NodeInstances,
+    vm: &'a mut Engine,
+    ref_ext_uis: &'a [&'a dyn RefExtUi],
+    validate: bool,
+    inlets: Vec<Id>,
+    outlets: Vec<Id>,
+    writes: Vec<StateWrite>,
+}
+
+impl<'a> NodePass<'a> {
+    fn new(
+        env: &'a Env<'a>,
+        codec: &'a NodeCodec,
+        graph: &DataGraph,
+        instances: &'a mut NodeInstances,
+        vm: &'a mut Engine,
+        ref_ext_uis: &'a [&'a dyn RefExtUi],
+        validate: bool,
+    ) -> Self {
+        let (inlets, outlets) = crate::inlet_outlet_ids(env, codec, graph, instances);
+        Self {
+            env,
+            codec,
+            instances,
+            vm,
+            ref_ext_uis,
+            validate,
+            inlets,
+            outlets,
+            writes: Vec::new(),
+        }
+    }
+
+    /// Restore the instance before the next pane. Unknown tags have no
+    /// instance. The scene can still draw their sockets. The callback reports
+    /// an edit. The returned flag tells whether it was saved.
+    fn with_node<R>(
+        &mut self,
+        graph: &mut DataGraph,
+        id: graph_scene::NodeIndex,
+        show: impl FnOnce(Option<&mut DynNode>, NodeCtx, &[String], &mut NodeInstances) -> (bool, R),
+    ) -> (bool, R) {
+        let ix = id.index();
+        let mut entry = self.instances.take(self.codec, ix, &graph[id]).ok();
+        let (node, lost): (_, &[String]) = match &mut entry {
+            Some(entry) => (Some(&mut entry.inst.node), &entry.lost),
+            None => (None, &[]),
+        };
+        let path = [ix];
+        let ctx = NodeCtx::new(
+            self.env,
+            graph,
+            &path,
+            &self.inlets,
+            &self.outlets,
+            self.ref_ext_uis,
+            self.vm,
+            &mut self.writes,
+        )
+        .read_only(!lost.is_empty());
+        let (edited, response) = show(node, ctx, lost, self.instances);
+        let changed = entry.is_some_and(|entry| {
+            self.instances
+                .restore(ix, entry, &mut graph[id], edited, self.validate)
+        });
+        (changed, response)
+    }
+}
 
 /// Convert a UTC datetime to the local timezone. Falls back to UTC when the
 /// local offset is unavailable.

@@ -695,8 +695,6 @@ fn render_node_view<Access>(
             let env = gantz.env;
             let ref_ext_uis = gantz.ref_ext_uis;
             let validate = gantz.validates_change_tracking();
-            // VM-state writes recorded by the node's `NodeCtx`.
-            let mut writes = Vec::new();
             // Scope child widget ids by head and path so views never
             // share ids with each other or the in-graph node.
             let result = ui
@@ -705,36 +703,33 @@ fn render_node_view<Access>(
                         let &[n_ix] = path.as_slice() else {
                             return None;
                         };
-                        let (inlets, outlets) =
-                            crate::inlet_outlet_ids(env, codec, data.graph, data.instances);
                         let n_id = graph_scene::NodeIndex::new(n_ix);
-                        let weight = data.graph.node_weight(n_id)?;
-                        // Panes render sequentially, so each take and
-                        // restore pair completes within its site.
-                        let mut entry = data.instances.take(codec, n_ix, weight).ok()?;
-                        // A locked node's view is read-only. See
-                        // `InstanceEntry::lost`.
-                        let locked = !entry.lost.is_empty();
-                        if locked {
-                            widget::locked_label(ui, &entry.lost);
-                        }
-                        let ctx = NodeCtx::new(
+                        data.graph.node_weight(n_id)?;
+                        let mut pass = widget::NodePass::new(
                             env,
+                            codec,
                             data.graph,
-                            &path,
-                            &inlets,
-                            &outlets,
-                            ref_ext_uis,
+                            data.instances,
                             data.vm,
-                            &mut writes,
-                        )
-                        .read_only(locked);
-                        let node = &mut entry.inst.node;
-                        let r = ui.add_enabled_ui(!locked, |ui| node.view_ui(ctx, ui)).inner;
-                        let weight = &mut data.graph[n_id];
-                        let changed = data
-                            .instances
-                            .restore(n_ix, entry, weight, r.changed, validate);
+                            ref_ext_uis,
+                            validate,
+                        );
+                        let (changed, response) =
+                            pass.with_node(data.graph, n_id, |node, ctx, lost, _| {
+                                let Some(node) = node else {
+                                    return (false, None);
+                                };
+                                let locked = ctx.is_read_only();
+                                if locked {
+                                    widget::locked_label(ui, lost);
+                                }
+                                let r =
+                                    ui.add_enabled_ui(!locked, |ui| node.view_ui(ctx, ui)).inner;
+                                (r.changed, Some(r))
+                            });
+                        let mut r = response?;
+                        r.payloads
+                            .extend(crate::action::state_written(&mut pass.writes));
                         let edges_moved = r.moved_inputs.is_some_and(|moves| {
                             graph_scene::move_input_edges(data.graph, n_id, &moves)
                         });
@@ -753,9 +748,6 @@ fn render_node_view<Access>(
                         gantz_response.changed_heads.push(head.clone());
                     }
                     gantz_response.responses.extend(Some(&head), payloads);
-                    gantz_response
-                        .responses
-                        .extend(Some(&head), crate::action::state_written(&mut writes));
                 }
                 _ => {
                     // Head open but node missing at `path`, for example
@@ -1717,12 +1709,17 @@ pub(super) fn node_inspector<'a>(
             .show(ui, |ui| {
                 let graph = &mut *root;
                 let ids: Vec<_> = graph.node_identifiers().collect();
-                let (inlets, outlets) = crate::inlet_outlet_ids(registry, codec, graph, instances);
+                let mut pass = widget::NodePass::new(
+                    registry,
+                    codec,
+                    graph,
+                    instances,
+                    vm,
+                    ref_ext_uis,
+                    validate,
+                );
                 // The rect of the first selected node, used to scroll to it.
                 let mut selected_rect: Option<egui::Rect> = None;
-                // VM-state writes recorded by each node's `NodeCtx`. They
-                // drain per node into `StateWritten` payloads.
-                let mut writes = Vec::new();
                 for id in ids {
                     let is_selected = head_state.scene.interaction.selection.nodes.contains(&id);
                     let frame = widget::kit::card_frame(ui, is_selected);
@@ -1734,51 +1731,32 @@ pub(super) fn node_inspector<'a>(
                             frame.show(ui, |ui| {
                                 widget::kit::exact_width(ui, |ui| {
                                     widget::kit::card_controls(ui);
-                                    let Some(weight) = graph.node_weight(id) else {
-                                        return;
-                                    };
-                                    let ix = id.index();
-                                    // An unknown tag shows a weak placeholder row.
-                                    let Ok(mut entry) = instances.take(codec, ix, weight) else {
-                                        ui.weak(format!("{} (unknown node type)", weight.tag));
-                                        return;
-                                    };
-                                    // A locked node shows why above its disabled rows. See
-                                    // `InstanceEntry::lost`.
-                                    let locked = !entry.lost.is_empty();
-                                    if locked {
-                                        widget::locked_label(ui, &entry.lost);
-                                        if !immutable && widget::discard_button(ui) {
-                                            let drop = crate::DropUnknownData { node: id };
-                                            responses.push(DynResponse::new(drop));
-                                        }
-                                    }
-                                    let path = [ix];
-                                    let ctx = NodeCtx::new(
-                                        registry,
-                                        graph,
-                                        &path[..],
-                                        &inlets,
-                                        &outlets,
-                                        ref_ext_uis,
-                                        vm,
-                                        &mut writes,
-                                    )
-                                    .read_only(locked);
-                                    let node = &mut entry.inst.node;
-                                    let resp =
-                                        widget::NodeInspector::new(node, ctx, immutable || locked)
+                                    let (saved, clicked) =
+                                        pass.with_node(graph, id, |node, ctx, lost, _| {
+                                            let Some(node) = node else {
+                                                let tag = &ctx.graph()[id].tag;
+                                                ui.weak(format!("{tag} (unknown node type)"));
+                                                return (false, false);
+                                            };
+                                            let locked = ctx.is_read_only();
+                                            if locked {
+                                                widget::locked_label(ui, lost);
+                                                if !immutable && widget::discard_button(ui) {
+                                                    let drop = crate::DropUnknownData { node: id };
+                                                    responses.push(DynResponse::new(drop));
+                                                }
+                                            }
+                                            let resp = widget::NodeInspector::new(
+                                                node,
+                                                ctx,
+                                                immutable || locked,
+                                            )
                                             .show(ui);
-                                    let weight = &mut graph[id];
-                                    changed |= instances.restore(
-                                        ix,
-                                        entry,
-                                        weight,
-                                        resp.changed,
-                                        validate,
-                                    );
-                                    responses.extend(resp.payloads);
-                                    if resp.label_response.clicked() {
+                                            responses.extend(resp.payloads);
+                                            (resp.changed, resp.label_response.clicked())
+                                        });
+                                    changed |= saved;
+                                    if clicked {
                                         let sel = &mut head_state.scene.interaction.selection.nodes;
                                         if ui.input(|i| i.modifiers.command) {
                                             if !sel.remove(&id) {
@@ -1793,7 +1771,7 @@ pub(super) fn node_inspector<'a>(
                             })
                         })
                     });
-                    responses.extend(crate::action::state_written(&mut writes));
+                    responses.extend(crate::action::state_written(&mut pass.writes));
                     if is_selected && selected_rect.is_none() {
                         selected_rect = Some(card.response.rect);
                     }
@@ -1935,41 +1913,145 @@ mod tests {
         graph
     }
 
+    struct Open {
+        heads: [gantz_ca::Head; 2],
+        graphs: [gantz_ca::DataGraph; 2],
+        instances: [crate::node::NodeInstances; 2],
+        vm: Engine,
+    }
+
+    impl Open {
+        fn new(graphs: [gantz_ca::DataGraph; 2]) -> Self {
+            Self {
+                heads: ["main", "other"].map(|s| gantz_ca::Head::Branch(s.parse().unwrap())),
+                graphs,
+                instances: Default::default(),
+                vm: Engine::new_base(),
+            }
+        }
+    }
+
+    impl HeadAccess for Open {
+        fn heads(&self) -> &[gantz_ca::Head] {
+            &self.heads
+        }
+        fn with_head_mut<R>(
+            &mut self,
+            head: &gantz_ca::Head,
+            f: impl FnOnce(crate::HeadDataMut<'_>) -> R,
+        ) -> Option<R> {
+            let ix = self.heads.iter().position(|h| h == head)?;
+            Some(f(crate::HeadDataMut {
+                graph: &mut self.graphs[ix],
+                vm: &mut self.vm,
+                view: &mut Default::default(),
+                instances: &mut self.instances[ix],
+            }))
+        }
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, gantz_nodetag::NodeTag)]
+    struct Probe {
+        edited: bool,
+    }
+
+    impl gantz_core::Node for Probe {
+        fn expr(&self, _: node::ExprCtx<'_, '_>) -> node::ExprResult {
+            node::parse_expr("void")
+        }
+    }
+
+    impl NodeUi for Probe {
+        fn name(&self, _: &Env<'_>) -> std::borrow::Cow<'_, str> {
+            "probe".into()
+        }
+
+        fn ui(&mut self, ctx: NodeCtx, body: egui_graph::NodeCtx) -> crate::NodeUiResponse {
+            let framed = body.framed(|ui, _| {
+                assert!(!ctx.is_read_only() || !ui.is_enabled());
+                ui.label("probe")
+            });
+            let mut response = crate::NodeUiResponse::new(framed);
+            response.emit((ctx.is_read_only(), self.edited));
+            response
+        }
+
+        fn view_ui(&mut self, ctx: NodeCtx, ui: &mut egui::Ui) -> crate::NodeViewResponse {
+            assert!(!ctx.is_read_only() || !ui.is_enabled());
+            let mut response = crate::NodeViewResponse::default();
+            if !ctx.is_read_only() && !self.edited {
+                self.edited = true;
+                response.mark_changed();
+            }
+            response.emit((ctx.is_read_only(), self.edited));
+            response
+        }
+
+        fn inspector_ui(&mut self, ctx: NodeCtx, ui: &mut egui::Ui) -> crate::InspectorUiResponse {
+            assert!(!ctx.is_read_only() || !ui.is_enabled());
+            let mut response = crate::InspectorUiResponse::default();
+            response.emit((ctx.is_read_only(), self.edited));
+            response
+        }
+    }
+
+    #[test]
+    fn panes_share_edits_and_keep_unknown_fields_read_only() {
+        use crate::widget::{Gantz, GantzState};
+        use gantz_core::data::erase_node_typed;
+        let parts = EnvParts::new();
+        let codec = NodeCodec::new(Default::default(), [crate::node::kind::<Probe>()]);
+        let env = Env {
+            codec: &codec,
+            ..parts.env()
+        };
+        let probe = |edited| erase_node_typed(&Probe { edited }).unwrap();
+        let future = crate::test_node::with_unknown_field(probe(false));
+        let mut open = Open::new([future.clone(), probe(false)].map(|weight| {
+            let mut graph = gantz_ca::DataGraph::default();
+            graph.add_node(weight);
+            graph
+        }));
+        for (ix, head) in open.heads.clone().into_iter().enumerate() {
+            let locked = ix == 0;
+            let expected = if locked { future.clone() } else { probe(true) };
+            let mut state = GantzState::default();
+            let mut changes = Vec::new();
+            let view = Pane::NodeView(NodeViewPane {
+                head: head.clone(),
+                path: vec![0],
+                ty_name: "probe".into(),
+            });
+            for mut pane in [view, Pane::NodeInspector, Pane::GraphScene] {
+                let mut seen = Vec::new();
+                let _ = egui::Context::default().run_ui(Default::default(), |ui| {
+                    let names = Default::default();
+                    let mut response = Gantz::new(&env, &names)
+                        .validate_change_tracking(true)
+                        .render_windowed_pane(&mut state, ix, &mut open, &mut pane, ui);
+                    changes.extend(response.changed_heads);
+                    seen.extend(response.responses.take::<(bool, bool)>());
+                });
+                assert!(!seen.is_empty(), "{pane:?} did not render the probe");
+                for (_, (read_only, edited)) in seen {
+                    assert_eq!(read_only, locked, "{pane:?}");
+                    assert_eq!(edited, !locked, "{pane:?}");
+                }
+                assert_eq!(open.graphs[ix][graph_scene::NodeIndex::new(0)], expected);
+                assert!(open.instances[ix].peek(0, &expected).is_some());
+            }
+            assert_eq!(changes, if locked { vec![] } else { vec![head] });
+        }
+    }
+
     #[test]
     fn select_all_and_cut_use_the_same_graph() {
         use crate::widget::{Gantz, GantzState};
         use egui::{Key, Modifiers};
 
-        struct Open {
-            heads: [gantz_ca::Head; 2],
-            graphs: [gantz_ca::DataGraph; 2],
-            vm: Engine,
-        }
-        impl HeadAccess for Open {
-            fn heads(&self) -> &[gantz_ca::Head] {
-                &self.heads
-            }
-            fn with_head_mut<R>(
-                &mut self,
-                head: &gantz_ca::Head,
-                f: impl FnOnce(crate::HeadDataMut<'_>) -> R,
-            ) -> Option<R> {
-                let ix = self.heads.iter().position(|h| h == head)?;
-                Some(f(crate::HeadDataMut {
-                    graph: &mut self.graphs[ix],
-                    vm: &mut self.vm,
-                    view: &mut Default::default(),
-                    instances: &mut Default::default(),
-                }))
-            }
-        }
         let parts = EnvParts::new();
         let env = parts.env();
-        let mut open = Open {
-            heads: ["main", "other"].map(|s| gantz_ca::Head::Branch(s.parse().unwrap())),
-            graphs: [two_exprs(), two_exprs()],
-            vm: Engine::new_base(),
-        };
+        let mut open = Open::new([two_exprs(), two_exprs()]);
         let ctx = egui::Context::default();
         let mut state = GantzState::default();
         let [main, other] = open.heads.clone();

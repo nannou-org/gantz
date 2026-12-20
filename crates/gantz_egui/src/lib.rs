@@ -807,6 +807,14 @@ impl<'a> NodeCtx<'a> {
         }
     }
 
+    fn reborrow(&mut self) -> NodeCtx<'_> {
+        NodeCtx {
+            vm: &mut *self.vm,
+            writes: &mut *self.writes,
+            ..*self
+        }
+    }
+
     /// Mark the node read-only, for example because it holds data this build
     /// does not recognise. See [`node::InstanceEntry::lost`]. A read-only
     /// node must not change its own data, not even silently.
