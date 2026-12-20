@@ -61,8 +61,7 @@ pub enum WavError {
 /// A failure decoding blob bytes into an [`AudioAsset`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DecodeError {
-    /// The blob is shorter than the fixed header, or its declared sample count
-    /// disagrees with the trailing bytes.
+    /// The header is incomplete or inconsistent with the interleaved samples.
     #[error("malformed audio asset: {0}")]
     Malformed(&'static str),
     /// The blob's version tag is not one this build understands.
@@ -164,17 +163,21 @@ impl AudioAsset {
         }
         let num_channels = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
         let sample_rate = f64::from_le_bytes(bytes[5..13].try_into().unwrap());
-        let num_samples = u64::from_le_bytes(bytes[13..21].try_into().unwrap()) as usize;
-        let sample_bytes = &bytes[HEADER_LEN..];
-        if sample_bytes.len() != num_samples * 4 {
+        let num_samples = u64::from_le_bytes(bytes[13..21].try_into().unwrap());
+        let (sample_bytes, tail) = bytes[HEADER_LEN..].as_chunks::<4>();
+        if !tail.is_empty() || usize::try_from(num_samples) != Ok(sample_bytes.len()) {
             return Err(DecodeError::Malformed("sample count mismatch"));
         }
         if num_channels == 0 {
             return Err(DecodeError::Malformed("zero channels"));
         }
+        if !sample_bytes.len().is_multiple_of(num_channels) {
+            return Err(DecodeError::Malformed("partial frame"));
+        }
         let samples = sample_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
             .collect();
         Ok(AudioAsset {
             samples,
@@ -252,6 +255,39 @@ mod tests {
         assert_eq!(
             AudioAsset::decode(&bytes),
             Err(DecodeError::Malformed("sample count mismatch")),
+        );
+    }
+
+    #[test]
+    fn decode_rejects_sample_counts_that_truncate_or_wrap_to_the_payload_size() {
+        let mut bytes = AudioAsset::from_interleaved(Vec::new(), 1, 48_000.0).encode();
+        for count in [1u64 << 32, 1u64 << 62] {
+            bytes[13..21].copy_from_slice(&count.to_le_bytes());
+            assert_eq!(
+                AudioAsset::decode(&bytes),
+                Err(DecodeError::Malformed("sample count mismatch")),
+            );
+        }
+    }
+
+    #[test]
+    fn decode_requires_whole_samples_and_frames() {
+        let mut bytes = asset().encode();
+        bytes.push(0);
+        assert_eq!(
+            AudioAsset::decode(&bytes),
+            Err(DecodeError::Malformed("sample count mismatch")),
+        );
+        bytes.pop();
+        bytes[1..5].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            AudioAsset::decode(&bytes),
+            Err(DecodeError::Malformed("partial frame")),
+        );
+        bytes[1..5].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            AudioAsset::decode(&bytes),
+            Err(DecodeError::Malformed("zero channels")),
         );
     }
 
