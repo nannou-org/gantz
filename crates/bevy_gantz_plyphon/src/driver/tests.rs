@@ -1,5 +1,6 @@
 use super::*;
 use crate::tests::entities;
+use std::collections::HashSet;
 
 mod buffers;
 mod instances;

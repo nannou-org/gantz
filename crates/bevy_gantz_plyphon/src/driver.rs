@@ -1,6 +1,6 @@
 //! Reconcile open heads with the running synths and exchange data with the VM.
 
-use crate::alloc::{BufnumAlloc, BusAlloc, FADE_GRACE, NodeIds};
+use crate::alloc::{BufnumAlloc, BusAlloc, BusLease, FADE_GRACE, NodeIds};
 use crate::audio::{DspEngine, osc};
 use crate::{DspConfig, DspHead};
 use bevy_ecs::prelude::*;
@@ -12,12 +12,12 @@ use gantz_ca as ca;
 use gantz_core::node::graph::Graph;
 use gantz_core::steel::steel_vm::engine::Engine;
 use gantz_plyphon::{
-    AddAction, Backend, BufferSource, BusKey, DefCache, DeriveStatus, Embedded, FadeSink, GainRef,
+    AddAction, Backend, BufferSource, DefCache, DeriveStatus, Embedded, FadeSink, GainRef,
     ParamBinding, ROOT_GROUP_ID, ResolvedPart, ScopeOutBinding, ToNodeDsp, derive_template,
     describe_parts, flatten_from_registry, flatten_instance_children, instantiate,
 };
 use plyphon::{Controller, Nrt, StreamConsumer};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 // `std::time::Instant` panics on `wasm32-unknown-unknown`. `web_time::Instant`
@@ -127,6 +127,7 @@ struct FadingSynth {
 /// The slots a part holds from the first spawn command through the end of its fade.
 #[derive(Default)]
 struct PartResources {
+    buses: Vec<BusLease>,
     /// One slot per `~scopeout`. The cued scope stream whose samples the driver
     /// drains into the node's ring state each frame.
     scopes: Vec<ScopeSlot>,
@@ -477,13 +478,11 @@ fn retire_head(controller: &mut Controller, state: &mut HeadSynths, entity: Enti
             fade_out(controller, state, entity, synth);
         }
     }
-    state.bus_alloc.release_head(entity, Instant::now());
 }
 
 fn sweep(controller: &mut Controller, state: &mut HeadSynths, now: Instant) {
     for f in expire_fades(&mut state.fading, now) {
-        let _ = Embedded::new(controller).free_node(f.node_id);
-        free_resources(controller, state, f.resources, now);
+        free_synth(controller, state, f, now);
     }
     state.bus_alloc.sweep(now);
     state.bufnum_alloc.sweep(now);
@@ -516,9 +515,8 @@ fn poll_failed_synths(nrt: &mut Nrt) -> Vec<i32> {
 
 /// Drop each synth that the engine failed to start, by node id, from its head.
 /// For example, the engine's memory pool was full. No free is sent, since the
-/// node never existed. The part's def, buffer and scope references are
-/// released. Its bus runs stay allocated, as the respawn reuses them by key.
-/// A failed synth that was already replaced is left to its fade.
+/// node never existed. Release its resources immediately. A failed synth
+/// that was already replaced is left to its fade.
 ///
 /// Each head with a dropped part respawns it next frame through a structural
 /// sync, at most [`MAX_SPAWN_RETRIES`] times per graph. Returns the heads that
@@ -531,7 +529,6 @@ fn drop_failed_synths(
     if failed.is_empty() {
         return Vec::new();
     }
-    let now = Instant::now();
     let mut failed_heads: Vec<Entity> = Vec::new();
     for &id in failed {
         let found = state.heads.iter_mut().find_map(|(&entity, head)| {
@@ -542,7 +539,7 @@ fn drop_failed_synths(
             continue;
         };
         release_def(controller, &mut state.shared_defs, &part.def_name);
-        free_resources(controller, state, part.resources, now);
+        free_resources(controller, state, part.resources, None);
         if !failed_heads.contains(&entity) {
             failed_heads.push(entity);
         }
@@ -715,16 +712,6 @@ where
     };
 
     let snapshot = describe_head(&mut derived);
-    // Release bus runs whose keys are gone from the derivation.
-    let live_buses: HashSet<&BusKey> = derived
-        .iter()
-        .flat_map(|r| r.bus_writes.iter().chain(&r.bus_reads))
-        .map(|b| &b.key)
-        .collect();
-    state
-        .bus_alloc
-        .retain_head(entity, now, |key| live_buses.contains(key));
-
     let prev = state.heads.remove(&entity);
     let prev_muted = prev.as_ref().map_or(muted, |h| h.muted);
     // A retry of the same graph keeps counting failed spawns. A new graph
@@ -928,32 +915,32 @@ fn spawn_part(
 ) -> Result<PartSynth, SpawnError> {
     let now = Instant::now();
     let mut controls = Vec::new();
-    // Runs belong to the head. A sibling or a retry can reuse them even if this spawn fails.
-    for binding in part.bus_writes.into_iter().chain(part.bus_reads) {
-        let bus_key = (entity, binding.key);
-        let Some(run) = state.bus_alloc.get_or_alloc(bus_key, binding.channels, now) else {
-            log::error!("bevy_gantz_plyphon: private audio buses exhausted; part not spawned");
-            return Err(SpawnError::Permanent);
-        };
-        controls.push((binding.param, run.start as f32));
-    }
-
     let mut resources = PartResources::default();
-    for monitor in part.monitors {
-        let param = monitor.bufnum_param;
-        if let Some(scope) = cue_scope(
-            controller,
-            &mut state.bufnum_alloc,
-            monitor,
-            sample_rate,
-            now,
-        ) {
-            controls.push((param, scope.index as f32));
-            resources.scopes.push(scope);
-        }
-    }
-
     let start = || {
+        for binding in part.bus_writes.into_iter().chain(part.bus_reads) {
+            let Some(lease) = state
+                .bus_alloc
+                .acquire(entity, binding.key, binding.channels)
+            else {
+                log::error!("bevy_gantz_plyphon: private audio buses exhausted. Part not spawned");
+                return Err(SpawnError::Permanent);
+            };
+            controls.push((binding.param, lease.start as f32));
+            resources.buses.push(lease);
+        }
+        for monitor in part.monitors {
+            let param = monitor.bufnum_param;
+            if let Some(scope) = cue_scope(
+                controller,
+                &mut state.bufnum_alloc,
+                monitor,
+                sample_rate,
+                now,
+            ) {
+                controls.push((param, scope.index as f32));
+                resources.scopes.push(scope);
+            }
+        }
         for binding in part.buffers {
             let key = match binding.source {
                 BufferSource::Asset(asset) => BufferKey::Asset(asset),
@@ -1010,7 +997,7 @@ fn spawn_part(
             gains: part.gains,
         }),
         Err(error) => {
-            free_resources(controller, state, resources, now);
+            free_resources(controller, state, resources, None);
             Err(error)
         }
     }
@@ -1111,38 +1098,54 @@ fn initial_params(
 /// monitor-only one, has no audible output to de-click and is freed
 /// immediately.
 fn fade_out(controller: &mut Controller, state: &mut HeadSynths, entity: Entity, synth: PartSynth) {
-    if synth.gains.is_empty() {
-        let _ = Embedded::new(controller).free_node(synth.node_id);
-        free_resources(controller, state, synth.resources, Instant::now());
-    } else {
-        let mut backend = Embedded::new(controller);
-        let mut max_lag = 0.0f32;
-        for g in &synth.gains {
-            max_lag = max_lag.max(g.lag);
-            if let Err(e) = backend.set_control(synth.node_id, g.index, 0.0) {
-                log::error!("bevy_gantz_plyphon: fade-out set_control failed: {e:?}");
-            }
+    let mut backend = Embedded::new(controller);
+    let mut max_lag = 0.0f32;
+    for g in &synth.gains {
+        max_lag = max_lag.max(g.lag);
+        if let Err(e) = backend.set_control(synth.node_id, g.index, 0.0) {
+            log::error!("bevy_gantz_plyphon: fade-out set_control failed: {e:?}");
         }
-        // The buffers ride into the fading entry. Their refcounts drop only at
-        // the deadline, keeping the buffer resident through the crossfade so a
-        // respawn on the same asset never reloads.
-        state.fading.push(FadingSynth {
-            entity,
-            node_id: synth.node_id,
-            deadline: Instant::now() + FADE_GRACE.max(Duration::from_secs_f32(max_lag)),
-            resources: synth.resources,
-        });
+    }
+    let now = Instant::now();
+    let mut fading = FadingSynth {
+        entity,
+        node_id: synth.node_id,
+        deadline: now,
+        resources: synth.resources,
+    };
+    if synth.gains.is_empty() {
+        free_synth(controller, state, fading, now);
+    } else {
+        fading.deadline += FADE_GRACE.max(Duration::from_secs_f32(max_lag));
+        state.fading.push(fading);
     }
     // A fading synth holds its own compiled def until the node is freed.
     release_def(controller, &mut state.shared_defs, &synth.def_name);
+}
+
+/// Keep all bindings until the command ring accepts the free.
+fn free_synth(
+    controller: &mut Controller,
+    state: &mut HeadSynths,
+    mut synth: FadingSynth,
+    now: Instant,
+) {
+    if Embedded::new(controller).free_node(synth.node_id).is_err() {
+        synth.deadline = now;
+        state.fading.push(synth);
+        return;
+    }
+    free_resources(controller, state, synth.resources, Some(now));
 }
 
 fn free_resources(
     controller: &mut Controller,
     state: &mut HeadSynths,
     resources: PartResources,
-    now: Instant,
+    retired_at: Option<Instant>,
 ) {
+    let now = retired_at.unwrap_or_else(Instant::now);
+    state.bus_alloc.release(resources.buses, retired_at);
     for scope in resources.scopes {
         let _ = controller.close_recording(scope.index);
         state.bufnum_alloc.free(scope.index, now);
