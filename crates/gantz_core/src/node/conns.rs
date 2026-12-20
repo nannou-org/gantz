@@ -35,7 +35,7 @@ impl Conns {
     pub const MAX: usize = 256;
 
     /// The number of bytes used to represent the maximum number of bits.
-    const MAX_BYTES: usize = Self::MAX / core::mem::size_of::<u8>();
+    const MAX_BYTES: usize = Self::MAX / u8::BITS as usize;
 
     /// Creates a new `Conns` with the given number of connections.
     ///
@@ -154,13 +154,15 @@ impl Conns {
 
 impl CaHash for Conns {
     fn hash(&self, hasher: &mut gantz_ca::Hasher) {
-        // Conns len is limited to 256.
-        let len: u8 = self
-            .len()
-            .try_into()
-            .expect("len cannot be greater than u8::MAX");
-        len.hash(hasher);
-        self.bytes.hash(hasher);
+        // Content addresses include a length byte and 256 bytes of zero-padded
+        // bits. Store the high length byte in the last padding byte. It is zero
+        // for every length that fit in the original format.
+        let [lo, hi] = (self.len as u16).to_le_bytes();
+        let mut encoded = [0; 257];
+        encoded[0] = lo;
+        encoded[1..=Self::MAX_BYTES].copy_from_slice(&self.bytes);
+        encoded[256] = hi;
+        hasher.update(&encoded);
     }
 }
 
@@ -243,6 +245,28 @@ mod tests {
 
         let conns = Conns::unconnected(10).unwrap();
         assert_eq!(conns.len, 10);
+    }
+
+    #[test]
+    fn content_address_boundaries() {
+        use gantz_ca::content_addr;
+
+        assert_eq!(Conns::MAX_BYTES, 32);
+        let mut encoded = [0u8; 257];
+        assert_eq!(content_addr(&Conns::empty()), content_addr(&encoded));
+
+        let mut conns = Conns::unconnected(255).unwrap();
+        encoded[0] = 255;
+        assert_eq!(content_addr(&conns), content_addr(&encoded));
+        conns.set(254, true).unwrap();
+        encoded[32] = 0x40;
+        assert_eq!(content_addr(&conns), content_addr(&encoded));
+
+        let mut full = Conns::unconnected(256).unwrap();
+        let clear = content_addr(&full);
+        assert_ne!(clear, content_addr(&Conns::empty()));
+        full.set(255, true).unwrap();
+        assert_ne!(clear, content_addr(&full));
     }
 
     #[test]
