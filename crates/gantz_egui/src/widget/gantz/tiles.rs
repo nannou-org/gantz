@@ -618,15 +618,8 @@ pub(super) fn impose_fixed_sizes(
             impose_split(tree, &split, state.sidebar_width, area.width(), gap);
         }
     }
-    if state.view_toggles.logs
-        || state.view_toggles.steel
-        || state.view_toggles.gui_preview
-        || state.view_toggles.gui_tree
-        || state.view_toggles.timeline
-    {
-        if let Some(split) = tray_split(tree) {
-            impose_split(tree, &split, state.tray_height, area.height(), gap);
-        }
+    if let Some(split) = tray_split(tree) {
+        impose_split(tree, &split, state.tray_height, area.height(), gap);
     }
 }
 
@@ -1194,6 +1187,27 @@ mod tests {
             .split(&visible, linear_avail(extent, gap, visible.len()));
         let ix = visible.iter().position(|&c| c == child).expect("visible");
         points[ix]
+    }
+
+    #[test]
+    fn tray_height_holds_with_only_an_extension_or_node_view() {
+        for pane in [Pane::Ext("scope".into()), node_view("main", &[1])] {
+            let mut tree = create_tree();
+            let mut state = GantzState::new();
+            state.tray_height = 200.0;
+            insert_tray_pane(&mut tree, pane.clone());
+            set_pane_visible(&mut state.view_toggles, &pane, true);
+            set_tile_visibility(&mut tree, &state.view_toggles);
+
+            let tray = tray_split(&tree).unwrap();
+            let gap = state.style.shape.separator_width;
+            for h in [600.0, 1000.0] {
+                let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, h));
+                impose_fixed_sizes(&mut tree, &state, area);
+                let height = laid_out_points(&tree, tray.container, tray.fixed, h, gap);
+                assert!((height - 200.0).abs() < 0.01, "{pane:?} at {h}: {height}");
+            }
+        }
     }
 
     /// A pane dropped between the scene and the tray adds a row to their
