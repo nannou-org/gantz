@@ -4,6 +4,7 @@ use egui_extras::{Column, TableBuilder};
 use log::Level;
 use web_time::SystemTime;
 
+#[derive(Hash)]
 pub(super) struct Row<'a> {
     pub level: Level,
     pub message: &'a str,
@@ -16,7 +17,7 @@ pub(super) struct Row<'a> {
 pub(super) struct State {
     text_filter: String,
     auto_scroll: bool,
-    latest: Option<SystemTime>,
+    latest: Option<egui::Id>,
     show_time: bool,
     show_level: bool,
     show_target: bool,
@@ -26,12 +27,15 @@ pub(super) struct State {
 const MESSAGE_MIN_WIDTH: f32 = 100.0;
 
 impl State {
-    // Newest first. Scroll back to the top when a message arrives or the
-    // user turns following back on.
-    fn follow(&mut self, latest: Option<SystemTime>) -> bool {
-        let previous = self.latest;
-        self.latest = if self.auto_scroll { latest } else { None };
-        self.auto_scroll && previous != latest
+    // Timestamps can repeat within one tick. A full queue can also replace
+    // the newest row without changing the number of visible rows.
+    fn follow(&mut self, rows: &[Row<'_>]) -> bool {
+        if !self.auto_scroll {
+            self.latest = None;
+            return false;
+        }
+        let latest = rows.first().map(|row| egui::Id::new((rows.len(), row)));
+        std::mem::replace(&mut self.latest, latest) != latest
     }
 }
 
@@ -108,10 +112,10 @@ pub(super) fn show<'a>(
     mut target_ui: impl FnMut(&mut egui::Ui, egui::Color32, &str),
 ) {
     let filter = state.text_filter.to_lowercase();
-    let mut entries = entries
+    let rows: Vec<_> = entries
         .rev()
         .filter(|row| matches_filter(row, &filter))
-        .peekable();
+        .collect();
     let copy_id = id.with("copy");
     copy_menu::keep(ui, copy_id);
     ui.spacing_mut().item_spacing.x = 14.0;
@@ -119,7 +123,7 @@ pub(super) fn show<'a>(
     let mut table = TableBuilder::new(ui)
         .id_salt(id)
         .cell_layout(egui::Layout::left_to_right(egui::Align::TOP));
-    if state.follow(entries.peek().map(|e| e.timestamp)) {
+    if state.follow(&rows) {
         table = table.vertical_scroll_offset(0.0);
     }
     if state.show_time {
@@ -141,7 +145,8 @@ pub(super) fn show<'a>(
             let text = ui.visuals().text_color();
             let strong = ui.visuals().strong_text_color();
             let now = SystemTime::now();
-            let rows: Vec<_> = entries
+            let layouts: Vec<_> = rows
+                .iter()
                 .map(|entry| {
                     let freshness = freshness(now, entry.timestamp);
                     let color = text.lerp_to_gamma(strong, freshness);
@@ -151,16 +156,17 @@ pub(super) fn show<'a>(
                         width,
                         state.wrap_messages,
                         color,
-                        &entry,
+                        entry,
                     );
-                    (entry, color, galley, freshness)
+                    (color, galley, freshness)
                 })
                 .collect();
-            let heights = rows
+            let heights = layouts
                 .iter()
-                .map(|(_, _, galley, _)| galley.size().y.max(18.0));
+                .map(|(_, galley, _)| galley.size().y.max(18.0));
             body.heterogeneous_rows(heights, |mut row| {
-                let (entry, color, galley, freshness) = &rows[row.index()];
+                let entry = &rows[row.index()];
+                let (color, galley, freshness) = &layouts[row.index()];
                 if state.show_time {
                     row.col(|ui| copy_menu::menu(&time_label(ui, entry.timestamp), copy_id));
                 }
@@ -269,16 +275,25 @@ mod tests {
     const MESSAGE: &str = "A long message that wraps onto several lines in a narrow pane";
 
     #[test]
-    fn following_resumes_at_the_latest_row() {
+    fn following_detects_same_tick_messages_and_resumes_at_the_latest_row() {
         let mut state = State::default();
-        let first = SystemTime::now();
-        let second = first + std::time::Duration::from_secs(1);
-        assert!(state.follow(Some(first)));
-        assert!(!state.follow(Some(first)));
+        let timestamp = SystemTime::now();
+        let row = |message, count| Row {
+            level: Level::Info,
+            message,
+            target: "test",
+            timestamp,
+            count,
+        };
+        assert!(state.follow(&[row("a", 1)]));
+        assert!(!state.follow(&[row("a", 1)]));
+        assert!(state.follow(&[row("a", 2)]));
+        assert!(state.follow(&[row("b", 1)]));
+        assert!(state.follow(&[row("b", 1), row("c", 1), row("b", 1)]));
         state.auto_scroll = false;
-        assert!(!state.follow(Some(second)));
+        assert!(!state.follow(&[row("d", 1)]));
         state.auto_scroll = true;
-        assert!(state.follow(Some(second)));
+        assert!(state.follow(&[row("d", 1)]));
     }
 
     #[test]
