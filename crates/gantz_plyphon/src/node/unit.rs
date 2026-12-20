@@ -391,7 +391,7 @@ impl gantz_nodedef::NodeDef for UnitNode {
         if let Some(name) = edit.strip_prefix(LAG) {
             let lag = value
                 .as_f64()
-                .filter(|v| v.is_finite())?
+                .filter(|v| v.is_finite() && *v >= 0.0)?
                 .min(MAX_LAG.into());
             node.try_set_lag(name.into(), lag as f32).ok()?;
         } else if let Some(name) = edit.strip_prefix(INIT) {
@@ -765,6 +765,16 @@ mod tests {
         assert_eq!(to_datum(&node).unwrap(), unit_datum("SinOsc", None));
         assert_eq!(from_datum::<UnitNode>(sine_with_lag(0.0)).unwrap(), node);
         assert_eq!(freq_control_lag(&node), None);
+    }
+
+    #[test]
+    fn a_negative_edit_that_rounds_to_zero_cannot_clear_a_lag() {
+        use gantz_nodedef::NodeDef;
+        let node: UnitNode = from_datum(sine_with_lag(0.25)).unwrap();
+        let tiny = Datum::F64(-f64::MIN_POSITIVE);
+        assert!(node.edit("lag:freq", &tiny).is_none());
+        let cleared = node.edit("lag:freq", &Datum::F64(0.0)).unwrap();
+        assert_eq!(freq_control_lag(&cleared), None);
     }
 
     #[test]
