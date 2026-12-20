@@ -760,118 +760,283 @@ fn nodes(
     let get_node = |ca: &gantz_ca::ContentAddr| registry.node(ca);
     let meta_ctx = gantz_core::node::MetaCtx::new(&get_node);
     let node_ids: Vec<_> = graph.node_identifiers().collect();
-    let (inlets, outlets) = crate::inlet_outlet_ids(registry, codec, graph, instances);
+    let mut pass = super::NodePass::new(registry, codec, graph, instances, vm, &[], validate);
     let mut node_responses = Vec::with_capacity(node_ids.len());
     let mut nodes_to_reset = Vec::new();
     let mut request_layout = false;
     let mut request_align: Option<egui_graph::AlignBy> = None;
-    // VM-state writes recorded by each node's `NodeCtx`. They drain per node
-    // into `StateWritten` payloads.
-    let mut writes = Vec::new();
     // Each socket and its doc. The one nearest the pointer shows its doc.
     let mut socket_hovers = Vec::new();
     for n_id in node_ids {
         let n_ix = graph.to_index(n_id);
         let node_id = egui_graph::NodeId::from_u64(n_ix as u64);
-        // Take the node's cached instance for the duration of the iteration.
-        // It reifies fresh when the stored weight differs from the cache
-        // entry's witness. An unknown tag renders as an opaque placeholder
-        // whose weight round-trips untouched. Selection, movement, deletion
-        // and edge edits still work.
-        let mut instance = instances.take(codec, n_ix, &graph[n_id]).ok();
-        // A node holding data this build does not recognise is locked. See
-        // `InstanceEntry::lost`.
-        let lost = instance.as_ref().map_or_else(Vec::new, |e| e.lost.clone());
-        let locked = !lost.is_empty();
-        let (inputs, outputs, flow) = match &instance {
-            Some(entry) => (
-                entry.inst.node.n_inputs(meta_ctx),
-                entry.inst.node.n_outputs(meta_ctx),
-                entry.inst.node.flow(registry),
-            ),
-            None => {
-                let (inputs, outputs) = placeholder_socket_counts(graph, n_id);
-                (inputs, outputs, egui::Direction::TopDown)
-            }
-        };
-        // Whether this node's UI or context menu marked a CA-affecting change.
-        // See the `changed` contract on `NodeUi`.
-        let mut node_changed = false;
-        let mut moved_inputs = None;
-        let mut node = egui_graph::node::Node::from_id(node_id)
-            .inputs(inputs)
-            .outputs(outputs)
-            .flow(flow)
-            .max_width(f32::INFINITY)
-            .content_enabled(!locked);
-        if jump {
-            node = node.animation_time(0.0);
-        }
-        let response = node.show(nctx, ui, |nui_ctx| match instance.as_mut() {
-            Some(entry) => {
-                // A node at this root level has the single-element state
-                // path `[n_ix]`.
-                let node_path = [n_ix];
-                let node_ctx = crate::NodeCtx::new(
-                    registry,
-                    graph,
-                    &node_path,
-                    &inlets,
-                    &outlets,
-                    &[],
-                    vm,
-                    &mut writes,
-                )
-                .read_only(locked);
-                let r = entry.inst.node.ui(node_ctx, nui_ctx);
-                node_changed |= r.changed;
-                moved_inputs = r.moved_inputs;
-                responses.extend(r.payloads);
-                r.framed
-            }
-            None => placeholder_ui(&graph[n_id], nui_ctx),
-        });
-        if locked {
-            lock_badge(ui, &response, &lost);
-        }
-
-        // Gather each socket's doc for the hover after the loop. Each node
-        // describes its own sockets. Markers read their stored docs.
-        // References resolve the referenced graph's marker docs via the
-        // registry.
-        let sockets = response.sockets();
-        let kinds = [
-            (SocketKind::Input, sockets.inputs().collect::<Vec<_>>()),
-            (SocketKind::Output, sockets.outputs().collect()),
-        ];
-        for (kind, socks) in kinds {
-            for (ix, sock) in socks {
-                let doc = instance
-                    .as_ref()
-                    .and_then(|e| e.inst.node.socket_doc(registry, kind, ix));
-                let resp = sock.clone();
-                socket_hovers.push(SocketHover {
-                    resp,
-                    kind,
-                    ix,
-                    doc,
+        let (saved, (response, moved_inputs)) = pass.with_node(
+            graph,
+            n_id,
+            |mut instance, mut node_ctx, lost, instances| {
+                let graph = node_ctx.graph();
+                let locked = node_ctx.is_read_only();
+                let (inputs, outputs, flow) = match &instance {
+                    Some(node) => (
+                        node.n_inputs(meta_ctx),
+                        node.n_outputs(meta_ctx),
+                        node.flow(registry),
+                    ),
+                    None => {
+                        let (inputs, outputs) = placeholder_socket_counts(graph, n_id);
+                        (inputs, outputs, egui::Direction::TopDown)
+                    }
+                };
+                // Whether this node's UI or context menu marked a CA-affecting change.
+                // See the `changed` contract on `NodeUi`.
+                let mut node_changed = false;
+                let mut moved_inputs = None;
+                let mut node = egui_graph::node::Node::from_id(node_id)
+                    .inputs(inputs)
+                    .outputs(outputs)
+                    .flow(flow)
+                    .max_width(f32::INFINITY)
+                    .content_enabled(!locked);
+                if jump {
+                    node = node.animation_time(0.0);
+                }
+                let response = node.show(nctx, ui, |nui_ctx| match instance.as_mut() {
+                    Some(node) => {
+                        let r = node.ui(node_ctx.reborrow(), nui_ctx);
+                        node_changed |= r.changed;
+                        moved_inputs = r.moved_inputs;
+                        responses.extend(r.payloads);
+                        r.framed
+                    }
+                    None => placeholder_ui(&graph[n_id], nui_ctx),
                 });
-            }
-        }
+                if locked {
+                    lock_badge(ui, &response, lost);
+                }
 
-        // A hover on the node's frame, where a press drags the node, shows
-        // what the node does. A reference to a named graph shows that
-        // graph's description.
-        let description = instance.as_ref().and_then(|e| {
-            let node = &e.inst.node;
-            node.description()
-                .map(std::borrow::Cow::Borrowed)
-                .or_else(|| registry.node_description(&node.name(registry)))
-        });
-        if let Some(description) = description {
-            (*response).clone().on_hover_text(description);
-        }
+                // Gather each socket's doc for the hover after the loop. Each node
+                // describes its own sockets. Markers read their stored docs.
+                // References resolve the referenced graph's marker docs via the
+                // registry.
+                let sockets = response.sockets();
+                let kinds = [
+                    (SocketKind::Input, sockets.inputs().collect::<Vec<_>>()),
+                    (SocketKind::Output, sockets.outputs().collect()),
+                ];
+                for (kind, socks) in kinds {
+                    for (ix, sock) in socks {
+                        let doc = instance
+                            .as_ref()
+                            .and_then(|node| node.socket_doc(registry, kind, ix));
+                        let resp = sock.clone();
+                        socket_hovers.push(SocketHover {
+                            resp,
+                            kind,
+                            ix,
+                            doc,
+                        });
+                    }
+                }
 
+                // A hover on the node's frame, where a press drags the node, shows
+                // what the node does. A reference to a named graph shows that
+                // graph's description.
+                let description = instance.as_ref().and_then(|node| {
+                    node.description()
+                        .map(std::borrow::Cow::Borrowed)
+                        .or_else(|| registry.node_description(&node.name(registry)))
+                });
+                if let Some(description) = description {
+                    (*response).clone().on_hover_text(description);
+                }
+
+                response.context_menu(|ui| {
+                    let selected = &state.interaction.selection.nodes;
+                    let target: HashSet<NodeIndex> = if selected.contains(&n_id) {
+                        selected.clone()
+                    } else {
+                        HashSet::from([n_id])
+                    };
+                    // Whether the action target is a multi-node selection. Captured
+                    // before `target` may be moved.
+                    let multi = target.len() > 1;
+                    let ctx = ui.ctx().clone();
+                    let keys = |action| crate::keybind::shortcut_text(&ctx, action);
+                    // The menu leads with what it acts on, then groups its items by
+                    // what they do: view, edit and state. Delete comes last.
+                    if let Some(node) = &instance {
+                        let heading = match multi {
+                            true => format!("{} nodes", target.len()),
+                            false => node.name(registry).to_string(),
+                        };
+                        kit::menu_heading(ui, &heading);
+                        // Demo graph, if the node has one.
+                        let demo_name = node.demo_graph(registry);
+                        let demo_btn =
+                            ui.add_enabled(demo_name.is_some(), egui::Button::new("open demo"));
+                        if let Some(name) = demo_name {
+                            if demo_btn.on_hover_text(format!("opens {name}")).clicked() {
+                                responses.push(DynResponse::new(OpenHead(gantz_ca::Head::Branch(
+                                    name.parse().expect("infallible"),
+                                ))));
+                                ui.close();
+                            }
+                        } else {
+                            demo_btn.on_disabled_hover_text("no associated demo");
+                        }
+                        // "open <name>" for nodes that reference a named graph.
+                        if let Some(head) = node.nav_head(registry)
+                            && ui
+                                .button(format!("open {head}"))
+                                .on_hover_text("open the referenced graph in a new tab")
+                                .clicked()
+                        {
+                            responses.push(DynResponse::new(OpenHead(head)));
+                            ui.close();
+                        }
+                        // Detach the right-clicked node's UI into a pane of its own as
+                        // a live mirror sharing VM state. Always available, even for
+                        // immutable graphs, since it only observes the node.
+                        if ui
+                            .button("open view")
+                            .on_hover_text("open this node's view in a pane of its own")
+                            .clicked()
+                        {
+                            let ty_name = node.name(registry).to_string();
+                            responses.push(DynResponse::new(OpenNodeView {
+                                path: vec![n_ix],
+                                ty_name,
+                            }));
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
+                    if kit::menu_item(ui, "copy", keys(crate::Action::Copy)).clicked() {
+                        responses.push(DynResponse::new(CopyNodes(target.clone())));
+                        ui.close();
+                    }
+                    if !immutable {
+                        let duplicate =
+                            kit::menu_item(ui, "duplicate", keys(crate::Action::Duplicate));
+                        if duplicate.clicked() {
+                            responses.push(DynResponse::new(crate::DuplicateNodes(target.clone())));
+                            ui.close();
+                        }
+                        // Nest the selected nodes into a new nested graph. Only
+                        // meaningful for a multi-node selection.
+                        if multi
+                            && ui
+                                .button("nest")
+                                .on_hover_text("nest the selected nodes into a new nested graph")
+                                .clicked()
+                        {
+                            responses.push(DynResponse::new(NestNodes(target.clone())));
+                            ui.close();
+                        }
+                        // Replace the right-clicked node via the node palette. Only
+                        // for a single node.
+                        if !multi
+                            && ui
+                                .button("replace")
+                                .on_hover_text(
+                                    "replace this node with another type, keeping its edges",
+                                )
+                                .clicked()
+                        {
+                            responses.push(DynResponse::new(OpenReplacePalette(n_id)));
+                            ui.close();
+                        }
+                        // Auto-layout the selection. Only meaningful for more than one
+                        // node.
+                        if multi
+                            && ui
+                                .button("auto-layout")
+                                .on_hover_text("lay out the selected nodes")
+                                .clicked()
+                        {
+                            request_layout = true;
+                            ui.close();
+                        }
+                        // Align the selection onto a common row or column, inferred
+                        // from the spread. Selection-only, so more than one node.
+                        if multi {
+                            ui.menu_button("align", |ui| {
+                                let mut item = |ui: &mut egui::Ui, label, hover, by| {
+                                    if ui.button(label).on_hover_text(hover).clicked() {
+                                        request_align = Some(by);
+                                        ui.close();
+                                    }
+                                };
+                                item(
+                                    ui,
+                                    "min edges",
+                                    "align the left (column) or top (row) edges",
+                                    egui_graph::AlignBy::Min,
+                                );
+                                item(
+                                    ui,
+                                    "centres",
+                                    "align the node centres",
+                                    egui_graph::AlignBy::Center,
+                                );
+                                item(
+                                    ui,
+                                    "max edges",
+                                    "align the right (column) or bottom (row) edges",
+                                    egui_graph::AlignBy::Max,
+                                );
+                            });
+                        }
+                        // This node is out of the cache until the menu closes.
+                        let stateful = target.iter().any(|&n| {
+                            if n == n_id {
+                                return instance
+                                    .as_ref()
+                                    .is_some_and(|node| node.stateful(meta_ctx));
+                            }
+                            graph.node_weight(n).is_some_and(|weight| {
+                                instances
+                                    .get_or_reify(codec, n.index(), weight)
+                                    .is_ok_and(|inst| inst.node.stateful(meta_ctx))
+                            })
+                        });
+                        if stateful || locked {
+                            ui.separator();
+                        }
+                        if stateful
+                            && ui
+                                .button("reset state")
+                                .on_hover_text("reset the node to its default state")
+                                .clicked()
+                        {
+                            nodes_to_reset.extend(target.iter().copied());
+                            ui.close();
+                        }
+                        // Drop the settings of a locked node that this build does not
+                        // recognise. See `InstanceEntry::lost`.
+                        if locked && super::discard_button(ui) {
+                            responses.push(DynResponse::new(crate::DropUnknownData { node: n_id }));
+                            ui.close();
+                        }
+                    }
+                    // Node-specific items, for example the log node's "open logs".
+                    if let Some(node) = instance.as_mut() {
+                        let cm = node.context_menu(&mut node_ctx, ui);
+                        node_changed |= cm.changed;
+                        responses.extend(cm.payloads);
+                    }
+                    if !immutable {
+                        ui.separator();
+                        if kit::danger_item(ui, "delete", Some("del".to_string())).clicked() {
+                            nodes_to_delete.extend(target);
+                            ui.close();
+                        }
+                    }
+                });
+                (node_changed, (response, moved_inputs))
+            },
+        );
+        *changed |= saved;
         if response.changed() {
             if let Some(ev) = response.edge_event() {
                 match ev {
@@ -903,203 +1068,6 @@ fn nodes(
             }
         }
 
-        response.context_menu(|ui| {
-            let selected = &state.interaction.selection.nodes;
-            let target: HashSet<NodeIndex> = if selected.contains(&n_id) {
-                selected.clone()
-            } else {
-                HashSet::from([n_id])
-            };
-            // Whether the action target is a multi-node selection. Captured
-            // before `target` may be moved.
-            let multi = target.len() > 1;
-            let ctx = ui.ctx().clone();
-            let keys = |action| crate::keybind::shortcut_text(&ctx, action);
-            // The menu leads with what it acts on, then groups its items by
-            // what they do: view, edit and state. Delete comes last.
-            if let Some(entry) = &instance {
-                let heading = match multi {
-                    true => format!("{} nodes", target.len()),
-                    false => entry.inst.node.name(registry).to_string(),
-                };
-                kit::menu_heading(ui, &heading);
-                // Demo graph, if the node has one.
-                let demo_name = entry.inst.node.demo_graph(registry);
-                let demo_btn = ui.add_enabled(demo_name.is_some(), egui::Button::new("open demo"));
-                if let Some(name) = demo_name {
-                    if demo_btn.on_hover_text(format!("opens {name}")).clicked() {
-                        responses.push(DynResponse::new(OpenHead(gantz_ca::Head::Branch(
-                            name.parse().expect("infallible"),
-                        ))));
-                        ui.close();
-                    }
-                } else {
-                    demo_btn.on_disabled_hover_text("no associated demo");
-                }
-                // "open <name>" for nodes that reference a named graph.
-                if let Some(head) = entry.inst.node.nav_head(registry) {
-                    if ui
-                        .button(format!("open {head}"))
-                        .on_hover_text("open the referenced graph in a new tab")
-                        .clicked()
-                    {
-                        responses.push(DynResponse::new(OpenHead(head)));
-                        ui.close();
-                    }
-                }
-                // Detach the right-clicked node's UI into a pane of its own as
-                // a live mirror sharing VM state. Always available, even for
-                // immutable graphs, since it only observes the node.
-                if ui
-                    .button("open view")
-                    .on_hover_text("open this node's view in a pane of its own")
-                    .clicked()
-                {
-                    let ty_name = entry.inst.node.name(registry).to_string();
-                    responses.push(DynResponse::new(OpenNodeView {
-                        path: vec![n_ix],
-                        ty_name,
-                    }));
-                    ui.close();
-                }
-                ui.separator();
-            }
-            if kit::menu_item(ui, "copy", keys(crate::Action::Copy)).clicked() {
-                responses.push(DynResponse::new(CopyNodes(target.clone())));
-                ui.close();
-            }
-            if !immutable {
-                let duplicate = kit::menu_item(ui, "duplicate", keys(crate::Action::Duplicate));
-                if duplicate.clicked() {
-                    responses.push(DynResponse::new(crate::DuplicateNodes(target.clone())));
-                    ui.close();
-                }
-                // Nest the selected nodes into a new nested graph. Only
-                // meaningful for a multi-node selection.
-                if multi
-                    && ui
-                        .button("nest")
-                        .on_hover_text("nest the selected nodes into a new nested graph")
-                        .clicked()
-                {
-                    responses.push(DynResponse::new(NestNodes(target.clone())));
-                    ui.close();
-                }
-                // Replace the right-clicked node via the node palette. Only
-                // for a single node.
-                if !multi
-                    && ui
-                        .button("replace")
-                        .on_hover_text("replace this node with another type, keeping its edges")
-                        .clicked()
-                {
-                    responses.push(DynResponse::new(OpenReplacePalette(n_id)));
-                    ui.close();
-                }
-                // Auto-layout the selection. Only meaningful for more than one
-                // node.
-                if multi
-                    && ui
-                        .button("auto-layout")
-                        .on_hover_text("lay out the selected nodes")
-                        .clicked()
-                {
-                    request_layout = true;
-                    ui.close();
-                }
-                // Align the selection onto a common row or column, inferred
-                // from the spread. Selection-only, so more than one node.
-                if multi {
-                    ui.menu_button("align", |ui| {
-                        let mut item = |ui: &mut egui::Ui, label, hover, by| {
-                            if ui.button(label).on_hover_text(hover).clicked() {
-                                request_align = Some(by);
-                                ui.close();
-                            }
-                        };
-                        item(
-                            ui,
-                            "min edges",
-                            "align the left (column) or top (row) edges",
-                            egui_graph::AlignBy::Min,
-                        );
-                        item(
-                            ui,
-                            "centres",
-                            "align the node centres",
-                            egui_graph::AlignBy::Center,
-                        );
-                        item(
-                            ui,
-                            "max edges",
-                            "align the right (column) or bottom (row) edges",
-                            egui_graph::AlignBy::Max,
-                        );
-                    });
-                }
-                // This node is out of the cache until the menu closes.
-                let stateful = target.iter().any(|&n| {
-                    if n == n_id {
-                        return instance
-                            .as_ref()
-                            .is_some_and(|entry| entry.inst.node.stateful(meta_ctx));
-                    }
-                    graph.node_weight(n).is_some_and(|weight| {
-                        instances
-                            .get_or_reify(codec, n.index(), weight)
-                            .is_ok_and(|inst| inst.node.stateful(meta_ctx))
-                    })
-                });
-                if stateful || locked {
-                    ui.separator();
-                }
-                if stateful
-                    && ui
-                        .button("reset state")
-                        .on_hover_text("reset the node to its default state")
-                        .clicked()
-                {
-                    nodes_to_reset.extend(target.iter().copied());
-                    ui.close();
-                }
-                // Drop the settings of a locked node that this build does not
-                // recognise. See `InstanceEntry::lost`.
-                if locked && super::discard_button(ui) {
-                    responses.push(DynResponse::new(crate::DropUnknownData { node: n_id }));
-                    ui.close();
-                }
-            }
-            // Node-specific items, for example the log node's "open logs".
-            if let Some(entry) = instance.as_mut() {
-                let node_path = [n_ix];
-                let mut node_ctx = crate::NodeCtx::new(
-                    registry,
-                    graph,
-                    &node_path,
-                    &inlets,
-                    &outlets,
-                    &[],
-                    vm,
-                    &mut writes,
-                )
-                .read_only(locked);
-                let cm = entry.inst.node.context_menu(&mut node_ctx, ui);
-                node_changed |= cm.changed;
-                responses.extend(cm.payloads);
-            }
-            if !immutable {
-                ui.separator();
-                if kit::danger_item(ui, "delete", Some("del".to_string())).clicked() {
-                    nodes_to_delete.extend(target);
-                    ui.close();
-                }
-            }
-        });
-
-        if let Some(entry) = instance {
-            let weight = &mut graph[n_id];
-            *changed |= instances.restore(n_ix, entry, weight, node_changed, validate);
-        }
         if let Some(moves) = moved_inputs
             && move_input_edges(graph, n_id, &moves)
         {
@@ -1109,7 +1077,7 @@ fn nodes(
             *changed = true;
         }
 
-        responses.extend(crate::action::state_written(&mut writes));
+        responses.extend(crate::action::state_written(&mut pass.writes));
         node_responses.push((n_id, response));
     }
 

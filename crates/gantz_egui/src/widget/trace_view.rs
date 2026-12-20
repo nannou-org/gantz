@@ -1,4 +1,4 @@
-use egui_extras::{Column, TableBuilder};
+use super::entry_table;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -12,23 +12,6 @@ pub struct TraceView {
     capture: TraceCapture,
     id: egui::Id,
     level: LevelFilter,
-}
-
-// State that needs to persist between frames.
-#[derive(Clone)]
-struct TraceViewState {
-    /// Substring filter over each entry's message and target. All
-    /// space-separated terms must match.
-    text_filter: String,
-    auto_scroll: bool,
-    /// Whether the Time, Level and Target columns are shown. Target defaults
-    /// off since it is the least useful column for most entries.
-    show_time: bool,
-    show_level: bool,
-    show_target: bool,
-    /// Whether a long message wraps within its column, rather than end in an
-    /// ellipsis.
-    wrap_messages: bool,
 }
 
 #[derive(Clone)]
@@ -58,23 +41,6 @@ struct MessageVisitor {
     /// The target of an event bridged from the `log` crate. The bridge gives
     /// every such event the target "log" and records the real one here.
     log_target: Option<String>,
-}
-
-impl TraceEntry {
-    fn system_time(&self) -> std::time::SystemTime {
-        crate::system_time_from_web(self.timestamp).expect("failed to convert")
-    }
-
-    fn freshness(&self) -> f32 {
-        let now = SystemTime::now();
-        if let Ok(duration) = now.duration_since(self.timestamp) {
-            if duration.as_secs_f32() >= 1.0 {
-                return 0.0;
-            }
-            return (1.0 - duration.as_secs_f32()).powf(3.0);
-        }
-        0.0
-    }
 }
 
 impl TraceCapture {
@@ -134,191 +100,37 @@ impl TraceView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
-        let state_id = self.id.with("state");
-        let mut state = ui
-            .memory_mut(|mem| mem.data.get_temp::<TraceViewState>(state_id))
-            .unwrap_or_else(|| TraceViewState {
-                text_filter: String::new(),
-                auto_scroll: true,
-                show_time: true,
-                show_level: true,
-                show_target: false,
-                wrap_messages: true,
+        let state = entry_table::controls(
+            ui,
+            self.id,
+            "trace options",
+            |ui| {
+                let _level = ui.label(format!("level {}", self.level));
+                #[cfg(not(target_arch = "wasm32"))]
+                _level.on_hover_text("adjust with RUST_LOG env var at startup");
+            },
+            || self.capture.clear(),
+        );
+        let entries = self.capture.get_entries();
+        let rows = entries
+            .iter()
+            .filter(|e| e.level <= self.level)
+            .map(|e| entry_table::Row {
+                level: match e.level {
+                    Level::ERROR => log::Level::Error,
+                    Level::WARN => log::Level::Warn,
+                    Level::INFO => log::Level::Info,
+                    Level::DEBUG => log::Level::Debug,
+                    Level::TRACE => log::Level::Trace,
+                },
+                message: &e.message,
+                target: &e.target,
+                timestamp: e.timestamp,
+                count: e.count,
             });
-
-        // A text filter, with an options button on the right that opens a popup
-        // menu of view settings.
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let h = ui.spacing().interact_size.y;
-                let btn = ui
-                    .add_sized([h, h], egui::Button::new(crate::widget::OPTIONS_GLYPH))
-                    .on_hover_text("trace options");
-                egui::Popup::menu(&btn)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| {
-                        // The level is fixed at startup by the `RUST_LOG` filter.
-                        #[allow(unused_variables)]
-                        let level_response = ui.label(format!("level {}", self.level));
-                        #[cfg(not(target_arch = "wasm32"))]
-                        level_response.on_hover_text("adjust with RUST_LOG env var at startup");
-                        ui.checkbox(&mut state.auto_scroll, "auto-scroll");
-                        ui.checkbox(&mut state.wrap_messages, "wrap messages");
-                        ui.separator();
-                        ui.label("columns");
-                        ui.checkbox(&mut state.show_time, "time");
-                        ui.checkbox(&mut state.show_level, "level");
-                        ui.checkbox(&mut state.show_target, "target");
-                        ui.separator();
-                        if ui.button("clear").clicked() {
-                            self.capture.clear();
-                        }
-                    });
-                // The filter fills the remaining width.
-                super::kit::field_visuals(ui);
-                egui::TextEdit::singleline(&mut state.text_filter)
-                    .desired_width(ui.available_width())
-                    .hint_text("filter logs")
-                    .margin(super::kit::FIELD_MARGIN)
-                    .show(ui);
-            });
+        entry_table::show(ui, self.id, state, rows, |ui, color, target| {
+            ui.colored_label(color, target);
         });
-
-        let mut entries = self.capture.get_entries();
-
-        entries.retain(|entry| match self.level {
-            LevelFilter::OFF => false,
-            LevelFilter::ERROR => entry.level <= Level::ERROR,
-            LevelFilter::WARN => entry.level <= Level::WARN,
-            LevelFilter::INFO => entry.level <= Level::INFO,
-            LevelFilter::DEBUG => entry.level <= Level::DEBUG,
-            LevelFilter::TRACE => true,
-        });
-
-        if !state.text_filter.is_empty() {
-            let filter = state.text_filter.to_lowercase();
-            entries.retain(|entry| {
-                let hay = format!("{} {}", entry.message, entry.target).to_lowercase();
-                filter.split_whitespace().all(|term| hay.contains(term))
-            });
-        }
-
-        // Show the newest entries first.
-        entries.reverse();
-
-        // The Time, Level and Target columns are optional. Message is always
-        // the trailing remainder column.
-        let (show_time, show_level, show_target) =
-            (state.show_time, state.show_level, state.show_target);
-        let copy_id = self.id.with("copy");
-        crate::widget::copy_menu::keep(ui, copy_id);
-        ui.spacing_mut().item_spacing.x = 14.0;
-        let table_w = crate::widget::table_width(ui);
-        let mut table = TableBuilder::new(ui)
-            .resizable(false)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::TOP));
-        if show_time {
-            table = table.column(Column::auto()); // Timestamp
-        }
-        if show_level {
-            table = table.column(Column::auto()); // Level
-        }
-        if show_target {
-            table = table.column(Column::auto().at_least(80.0)); // Target
-        }
-        table
-            .column(
-                Column::remainder()
-                    .at_least(crate::widget::MESSAGE_MIN_WIDTH)
-                    .clip(true),
-            ) // Message
-            .body(|mut body| {
-                let row_h = 18.0;
-                let text_color = body.ui_mut().style().visuals.text_color();
-                let strong = body.ui_mut().style().visuals.strong_text_color();
-                let level_colors =
-                    crate::widget::LevelColors::from_visuals(&body.ui_mut().style().visuals);
-                // Each message takes one line cut at its column's width, or wraps
-                // within it. Its galley sets the row's height.
-                let spacing = body.ui_mut().spacing().item_spacing.x;
-                let msg_w = crate::widget::message_width(table_w, body.widths(), spacing);
-                let font = egui::TextStyle::Body.resolve(body.ui_mut().style());
-                let rows: Vec<_> = entries
-                    .iter()
-                    .map(|entry| {
-                        let color = text_color.lerp_to_gamma(strong, entry.freshness());
-                        let painter = body.ui_mut().painter();
-                        let galley = crate::widget::message_galley(
-                            painter,
-                            &font,
-                            msg_w,
-                            state.wrap_messages,
-                            color,
-                            entry.count,
-                            &entry.message,
-                        );
-                        (color, galley)
-                    })
-                    .collect();
-                let heights = rows.iter().map(|(_, galley)| galley.size().y.max(row_h));
-                body.heterogeneous_rows(heights, |mut row| {
-                    let (text_color, galley) = &rows[row.index()];
-                    let text_color = *text_color;
-                    let entry = &entries[row.index()];
-                    let count = entry.count;
-
-                    if show_time {
-                        row.col(|ui| {
-                            let t = entry.system_time();
-                            let time = ui
-                                .weak(crate::widget::format_local_time(t))
-                                .on_hover_text(crate::widget::format_local_datetime(t));
-                            crate::widget::copy_menu::menu(&time, copy_id);
-                        });
-                    }
-
-                    if show_level {
-                        row.col(|ui| {
-                            let (color, text) = match entry.level {
-                                Level::ERROR => (level_colors.error, "error"),
-                                Level::WARN => (level_colors.warn, "warn"),
-                                Level::INFO => (level_colors.info, "info"),
-                                Level::DEBUG => (level_colors.debug, "debug"),
-                                Level::TRACE => (level_colors.trace, "trace"),
-                            };
-                            let level = ui.colored_label(color, text);
-                            crate::widget::copy_menu::menu(&level, copy_id);
-                        });
-                    }
-
-                    if show_target {
-                        row.col(|ui| {
-                            ui.colored_label(text_color, &entry.target);
-                        });
-                    }
-
-                    row.col(|ui| {
-                        let label =
-                            egui::Label::new(galley.clone()).show_tooltip_when_elided(false);
-                        let res = ui.add(label);
-                        let res = res.on_hover_text(match count > 1 {
-                            true => format!("{}\n\n{count} in a row", entry.message),
-                            false => entry.message.clone(),
-                        });
-                        crate::widget::copy_menu::menu(&res, copy_id);
-                    });
-
-                    if entry.freshness() > 0.0 {
-                        row.response().ctx.request_repaint();
-                    }
-                });
-            });
-
-        if state.auto_scroll {
-            ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-        }
-
-        ui.memory_mut(|mem| mem.data.insert_temp(state_id, state));
     }
 }
 

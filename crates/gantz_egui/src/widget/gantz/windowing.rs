@@ -1,7 +1,7 @@
 //! Panes popped out into windows.
 
 use super::state::{ViewToggles, load_ron, store_ron};
-use super::tiles::{Pane, add_graph_pane, add_node_view_pane, set_pane_visible};
+use super::tiles::{Pane, add_graph_pane, add_node_view_pane};
 
 /// A stable identity for a pane, used to key its window and to dedupe the
 /// windowed set. Singletons key on their variant. A node view keys on its
@@ -11,31 +11,7 @@ use super::tiles::{Pane, add_graph_pane, add_node_view_pane, set_pane_visible};
 ///
 /// [`GantzState::windowed_geometry`]: super::GantzState::windowed_geometry
 pub fn pane_key(pane: &Pane) -> String {
-    match pane {
-        Pane::Ext(key) => format!("ext:{key}"),
-        Pane::GraphConfig => "graph-config".to_string(),
-        Pane::GraphScene => "graph-scene".to_string(),
-        Pane::Graph(id) => format!("graph-pane:{id}"),
-        Pane::Graphs => "graphs".to_string(),
-        Pane::GuiPreview => "gui-preview".to_string(),
-        Pane::GuiTree => "gui-tree".to_string(),
-        Pane::Timeline => "timeline".to_string(),
-        Pane::GuiPerf => "gui-perf".to_string(),
-        Pane::History => "history".to_string(),
-        Pane::Logs => "logs".to_string(),
-        Pane::NodeInspector => "node-inspector".to_string(),
-        Pane::Settings => "settings".to_string(),
-        Pane::Steel => "steel".to_string(),
-        Pane::VmPerf => "vm-perf".to_string(),
-        Pane::NodeView(p) => {
-            use std::fmt::Write;
-            let mut s = format!("node-view:{}", p.head);
-            for seg in &p.path {
-                let _ = write!(s, ":{seg}");
-            }
-            s
-        }
-    }
+    pane.key()
 }
 
 /// egui-memory id under which the set of windowed panes persists, stored as a
@@ -111,11 +87,10 @@ pub(super) fn detach_pane(
     tile_id: egui_tiles::TileId,
     pane: &Pane,
 ) {
-    match pane {
-        Pane::Graph(_) | Pane::NodeView(_) => {
-            tiles.remove(tile_id);
-        }
-        _ => set_pane_visible(view, pane, false),
+    if pane.is_transient() {
+        tiles.remove(tile_id);
+    } else {
+        pane.set_enabled(view, false);
     }
     push_windowed(windowed, pane.clone());
 }
@@ -127,7 +102,7 @@ pub(super) fn redock_pane(view: &mut ViewToggles, tree: &mut egui_tiles::Tree<Pa
     match pane {
         Pane::NodeView(p) => add_node_view_pane(tree, p.head, p.path, p.ty_name),
         Pane::Graph(id) => add_graph_pane(tree, id),
-        pane => set_pane_visible(view, &pane, true),
+        pane => pane.set_enabled(view, true),
     }
 }
 

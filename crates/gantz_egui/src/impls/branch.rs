@@ -34,38 +34,14 @@ impl<'a> egui::Widget for BranchEdit<'a> {
             state.code = branch.src().to_string();
         }
 
-        let theme = crate::syntax::Theme::of(ui);
-
-        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-            super::code_galley(ui, &theme, buf.as_str(), wrap_width)
-        };
-
-        // `margin` is passed to both the editor and the width measurement.
-        let font_id = egui::FontSelection::from(egui::TextStyle::Monospace).resolve(ui.style());
-        let margin = egui::Margin::symmetric(4, 2);
-        // Fill the pane in the detached view, or size to the widest line in
-        // the graph.
-        let (desired_width, desired_rows) = if fill {
-            let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
-            let rows = ((ui.available_height() / row_h).floor() as usize).max(1);
-            (ui.available_width(), rows)
-        } else {
-            (
-                super::code_edit_desired_width(ui, &theme, &state.code, margin),
-                1,
-            )
-        };
-
-        let response = ui.add(
-            egui::TextEdit::multiline(&mut state.code)
-                .id(id)
-                .code_editor()
-                .font(font_id)
-                .margin(margin)
-                .desired_rows(desired_rows)
-                .desired_width(desired_width)
-                .hint_text("(if (= 0 $x) (list 0 '()) (list 1 '()))")
-                .layouter(&mut layouter),
+        let response = super::code_edit(
+            ui,
+            id,
+            &mut state.code,
+            fill,
+            egui::Margin::symmetric(4, 2),
+            "(if (= 0 $x) (list 0 '()) (list 1 '()))",
+            None,
         );
         if response.changed() {
             if let Ok(new_branch) =

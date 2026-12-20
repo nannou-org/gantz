@@ -1,5 +1,12 @@
 //! A collection of useful widgets for gantz.
+use crate::{
+    Env, NodeCtx,
+    action::StateWrite,
+    node::{DynNode, Id, NodeCodec, NodeInstances, RefExtUi},
+};
+use gantz_ca::DataGraph;
 use std::collections::VecDeque;
+use steel::steel_vm::engine::Engine;
 use time::{OffsetDateTime, UtcOffset, format_description};
 
 pub use buffered_edit::{BufferedEditResponse, buffered_edit};
@@ -40,6 +47,7 @@ pub mod checkbox_enabled;
 pub mod collab_config;
 pub(crate) mod copy_menu;
 pub mod edge_style;
+mod entry_table;
 pub mod ext_pane;
 pub mod gantz;
 pub mod global_config;
@@ -67,24 +75,76 @@ pub mod toast;
 #[cfg(feature = "tracing")]
 pub mod trace_view;
 
-/// Level label colours for the log and trace views.
-pub(crate) struct LevelColors {
-    pub error: egui::Color32,
-    pub warn: egui::Color32,
-    pub info: egui::Color32,
-    pub debug: egui::Color32,
-    pub trace: egui::Color32,
+/// The node contexts in one pane share a port scan and a VM write buffer.
+struct NodePass<'a> {
+    env: &'a Env<'a>,
+    codec: &'a NodeCodec,
+    instances: &'a mut NodeInstances,
+    vm: &'a mut Engine,
+    ref_ext_uis: &'a [&'a dyn RefExtUi],
+    validate: bool,
+    inlets: Vec<Id>,
+    outlets: Vec<Id>,
+    writes: Vec<StateWrite>,
 }
 
-impl LevelColors {
-    pub(crate) fn from_visuals(visuals: &egui::Visuals) -> Self {
+impl<'a> NodePass<'a> {
+    fn new(
+        env: &'a Env<'a>,
+        codec: &'a NodeCodec,
+        graph: &DataGraph,
+        instances: &'a mut NodeInstances,
+        vm: &'a mut Engine,
+        ref_ext_uis: &'a [&'a dyn RefExtUi],
+        validate: bool,
+    ) -> Self {
+        let (inlets, outlets) = crate::inlet_outlet_ids(env, codec, graph, instances);
         Self {
-            error: visuals.error_fg_color,
-            warn: visuals.warn_fg_color,
-            info: visuals.text_color(),
-            debug: visuals.weak_text_color(),
-            trace: visuals.weak_text_color(),
+            env,
+            codec,
+            instances,
+            vm,
+            ref_ext_uis,
+            validate,
+            inlets,
+            outlets,
+            writes: Vec::new(),
         }
+    }
+
+    /// Restore the instance before the next pane. Unknown tags have no
+    /// instance. The scene can still draw their sockets. The callback reports
+    /// an edit. The returned flag tells whether it was saved.
+    fn with_node<R>(
+        &mut self,
+        graph: &mut DataGraph,
+        id: graph_scene::NodeIndex,
+        show: impl FnOnce(Option<&mut DynNode>, NodeCtx, &[String], &mut NodeInstances) -> (bool, R),
+    ) -> (bool, R) {
+        let ix = id.index();
+        let mut entry = self.instances.take(self.codec, ix, &graph[id]).ok();
+        let (node, lost): (_, &[String]) = match &mut entry {
+            Some(entry) => (Some(&mut entry.inst.node), &entry.lost),
+            None => (None, &[]),
+        };
+        let path = [ix];
+        let ctx = NodeCtx::new(
+            self.env,
+            graph,
+            &path,
+            &self.inlets,
+            &self.outlets,
+            self.ref_ext_uis,
+            self.vm,
+            &mut self.writes,
+        )
+        .read_only(!lost.is_empty());
+        let (edited, response) = show(node, ctx, lost, self.instances);
+        let changed = entry.is_some_and(|entry| {
+            self.instances
+                .restore(ix, entry, &mut graph[id], edited, self.validate)
+        });
+        (changed, response)
     }
 }
 
@@ -101,9 +161,6 @@ pub(crate) const OPTIONS_GLYPH: &str = "⛭";
 
 /// The glyph that marks a locked node. See [`locked_text`].
 pub(crate) const LOCK_GLYPH: &str = "🔒";
-
-/// The least width of a log table's message column.
-pub(crate) const MESSAGE_MIN_WIDTH: f32 = 100.0;
 
 /// The button that discards a locked node's unrecognised settings. Returns
 /// whether it was clicked. See [`crate::DropUnknownData`].
@@ -148,49 +205,6 @@ pub(crate) fn format_local_datetime(system_time: std::time::SystemTime) -> Strin
 /// Format a SystemTime as a local `HH:MM:SS` time-of-day string without a date.
 pub(crate) fn format_local_time(system_time: std::time::SystemTime) -> String {
     format_local(system_time, "[hour]:[minute]:[second]")
-}
-
-/// The width that a log table in `ui` lays its columns out across. See
-/// [`message_width`].
-pub(crate) fn table_width(ui: &egui::Ui) -> f32 {
-    ui.available_rect_before_wrap().width() - ui.spacing().scroll.allocated_width()
-}
-
-/// The width of a log table's trailing message column: what the table's
-/// `table_width` leaves after its other columns and the `spacing` between
-/// them. It does not come from the column's own width, which an egui table
-/// never shrinks below the widest message of the last pass. A message laid
-/// out at that width would hold the column wide as its pane narrows.
-pub(crate) fn message_width(table_width: f32, widths: &[f32], spacing: f32) -> f32 {
-    let others = widths.split_last().map_or(0.0, |(_, others)| {
-        others.iter().sum::<f32>() + spacing * others.len() as f32
-    });
-    (table_width - others).max(MESSAGE_MIN_WIDTH)
-}
-
-/// Lay out a log message at `width`. Wrap it or truncate it with an ellipsis.
-/// Prefix repeated messages with a dim `×count`.
-pub(crate) fn message_galley(
-    painter: &egui::Painter,
-    font: &egui::FontId,
-    width: f32,
-    wrap: bool,
-    color: egui::Color32,
-    count: usize,
-    message: &str,
-) -> std::sync::Arc<egui::Galley> {
-    use egui::text::{LayoutJob, TextFormat};
-    let mut job = LayoutJob::default();
-    job.wrap = match wrap {
-        true => egui::text::TextWrapping::wrap_at_width(width),
-        false => egui::text::TextWrapping::truncate_at_width(width),
-    };
-    if count > 1 {
-        let format = TextFormat::simple(font.clone(), color.gamma_multiply(0.7));
-        job.append(&format!("×{count} "), 0.0, format);
-    }
-    job.append(message, 0.0, TextFormat::simple(font.clone(), color));
-    painter.layout_job(job)
 }
 
 /// A captured log or trace entry that can collapse consecutive duplicates
