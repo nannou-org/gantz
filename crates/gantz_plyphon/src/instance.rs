@@ -72,7 +72,9 @@ use crate::compile::{
     DeriveError, Derived, content_def_name, derive_synthdefs, dsp_sinks, is_buffer_input,
     structural_sig,
 };
-use crate::dsp::{BufferBinding, GainRef, ParamBinding, PortShapes, ScopeOutBinding, ToNodeDsp};
+use crate::dsp::{
+    Bindings, BufferBinding, ParamBinding, PortShapes, ScopeOutBinding, ToNodeDsp, with_bindings,
+};
 use crate::flatten::Flat;
 
 /// A content-addressed shape identifying one template variant of a child
@@ -155,35 +157,29 @@ pub struct TemplateBus {
     pub param: usize,
 }
 
-/// One region of a template. A region is a connected component of DSP nodes
-/// within a stage, derived as its own synthdef, plus the buses its def writes
-/// and reads. Binding paths are template-relative. [`instantiate`] absolutizes
-/// them.
-pub struct TemplateRegion {
-    /// A stable template-relative identity across re-derives, hashed from the
-    /// region's sink paths and bus keys. [`instantiate`] combines it with the
-    /// instance path prefix for the driver's keep/replace decision.
-    pub key: u64,
-    /// The def's [`structural_sig`]. The def name is [`content_def_name`] of
-    /// it.
-    pub sig: u64,
-    /// The region's synthdef, shared by every instance of the template.
-    pub def: Arc<SynthDef>,
-    /// Param bindings with template-relative node paths and def-local indices.
-    pub params: Vec<ParamBinding>,
-    /// Monitor bindings with template-relative node paths.
-    pub monitors: Vec<ScopeOutBinding>,
-    /// The def's driver-ramped fade gains.
-    pub gains: Vec<GainRef>,
-    /// Buffer bindings with template-relative node paths.
-    pub buffers: Vec<BufferBinding>,
-    /// The buses this region's def writes.
-    pub bus_writes: Vec<TemplateBus>,
-    /// The buses this region's def reads.
-    pub bus_reads: Vec<TemplateBus>,
-    /// The width and rate each dsp output port carried, keyed by
-    /// template-relative node path, for diagnostics.
-    pub shapes: PortShapes,
+with_bindings! {
+    /// One region of a template. A region is a connected component of DSP nodes
+    /// within a stage, derived as its own synthdef, plus the buses its def writes
+    /// and reads. Binding paths are template-relative. [`instantiate`] absolutizes
+    /// them.
+    pub struct TemplateRegion {
+        /// A stable template-relative identity across re-derives, hashed from the
+        /// region's sink paths and bus keys. [`instantiate`] combines it with the
+        /// instance path prefix for the driver's keep/replace decision.
+        pub key: u64,
+        /// The def's [`structural_sig`]. The def name is [`content_def_name`] of
+        /// it.
+        pub sig: u64,
+        /// The region's synthdef, shared by every instance of the template.
+        pub def: Arc<SynthDef>,
+        /// The buses this region's def writes.
+        pub bus_writes: Vec<TemplateBus>,
+        /// The buses this region's def reads.
+        pub bus_reads: Vec<TemplateBus>,
+        /// The width and rate each dsp output port carried, keyed by
+        /// template-relative node path, for diagnostics.
+        pub shapes: PortShapes,
+    }
 }
 
 /// One part of a [`GraphTemplate`].
@@ -223,6 +219,17 @@ pub struct GraphTemplate {
     pub outlets: Vec<Vec<(BusKey, usize)>>,
 }
 
+impl GraphTemplate {
+    /// The direct child variants to keep for [`instantiate`]. Pass these to
+    /// [`DefCache::retain_reachable`] for each live head.
+    pub fn child_variants(&self) -> impl Iterator<Item = &VariantKey> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::Instance(instance) => Some(&instance.variant),
+            Part::Region(_) => None,
+        })
+    }
+}
+
 /// A memoised cache of derived child templates, keyed by [`VariantKey`].
 #[derive(Default)]
 pub struct DefCache(HashMap<VariantKey, Arc<GraphTemplate>>);
@@ -243,6 +250,27 @@ impl DefCache {
         self.0.insert(key, t);
     }
 
+    /// Discard variants unreachable from `roots`. Include the direct children
+    /// of every template that will be instantiated again with this cache.
+    /// Descendants of each retained variant stay cached even on a cache hit.
+    pub fn retain_reachable<'a>(&mut self, roots: impl IntoIterator<Item = &'a VariantKey>) {
+        fn keep(key: &VariantKey, old: &mut DefCache, live: &mut DefCache) {
+            // Moving the entry marks it visited without cloning its key.
+            if let Some((key, template)) = old.0.remove_entry(key) {
+                for child in template.child_variants() {
+                    keep(child, old, live);
+                }
+                live.insert(key, template);
+            }
+        }
+
+        let mut live = Self::new();
+        for root in roots {
+            keep(root, self, &mut live);
+        }
+        *self = live;
+    }
+
     /// The number of cached variants.
     pub fn len(&self) -> usize {
         self.0.len()
@@ -259,35 +287,29 @@ impl DefCache {
 /// [`DeriveError::Unresolved`].
 pub type InstanceResolve<'g, N> = dyn Fn(&ContentAddr) -> Option<&'g Graph<Flat<N>>> + 'g;
 
-/// A part with its absolute path resolved. This is the driver's input.
-///
-/// [`instantiate`] produces it. Instances dissolve into their child
-/// template's regions, spawned per instance from the shared def, so only
-/// region parts remain, in global bus-writer-before-reader order.
-pub struct ResolvedPart {
-    /// The part's keep/replace identity, the template region key combined
-    /// with the instance path prefix. It is stable across re-derives while
-    /// the part's sinks and wiring shape stay put.
-    pub key: u64,
-    /// The def's [`structural_sig`].
-    pub sig: u64,
-    /// The shared, content-named synthdef.
-    pub def: Arc<SynthDef>,
-    /// Param bindings with absolute node paths and def-local indices.
-    pub params: Vec<ParamBinding>,
-    /// Monitor bindings with absolute node paths.
-    pub monitors: Vec<ScopeOutBinding>,
-    /// The def's driver-ramped fade gains.
-    pub gains: Vec<GainRef>,
-    /// Buffer bindings with absolute node paths.
-    pub buffers: Vec<BufferBinding>,
-    /// The buses this part's synth writes (absolute keys).
-    pub bus_writes: Vec<ResolvedBus>,
-    /// The buses this part's synth reads (absolute keys).
-    pub bus_reads: Vec<ResolvedBus>,
-    /// The width and rate each dsp output port carried, keyed by absolute
-    /// node path, for diagnostics.
-    pub shapes: PortShapes,
+with_bindings! {
+    /// A part with its absolute path resolved. This is the driver's input.
+    ///
+    /// [`instantiate`] produces it. Instances dissolve into their child
+    /// template's regions, spawned per instance from the shared def, so only
+    /// region parts remain, in global bus-writer-before-reader order.
+    pub struct ResolvedPart {
+        /// The part's keep/replace identity, the template region key combined
+        /// with the instance path prefix. It is stable across re-derives while
+        /// the part's sinks and wiring shape stay put.
+        pub key: u64,
+        /// The def's [`structural_sig`].
+        pub sig: u64,
+        /// The shared, content-named synthdef.
+        pub def: Arc<SynthDef>,
+        /// The buses this part's synth writes (absolute keys).
+        pub bus_writes: Vec<ResolvedBus>,
+        /// The buses this part's synth reads (absolute keys).
+        pub bus_reads: Vec<ResolvedBus>,
+        /// The width and rate each dsp output port carried, keyed by absolute
+        /// node path, for diagnostics.
+        pub shapes: PortShapes,
+    }
 }
 
 /// A [`TemplateBus`] with its key made absolute.
@@ -432,18 +454,15 @@ fn template_region(
 ) -> TemplateRegion {
     let sig = structural_sig(&derived.def);
     derived.def.name = content_def_name(sig);
-    TemplateRegion {
+    with_bindings!(TemplateRegion {
         key,
         sig,
         def: Arc::new(derived.def),
-        params: derived.params,
-        monitors: derived.monitors,
-        gains: derived.gains,
-        buffers: derived.buffers,
         bus_writes,
         bus_reads,
         shapes: derived.shapes,
-    }
+        ..derived
+    })
 }
 
 /// The template derivation. It classifies vertices, computes reach, assigns
@@ -980,12 +999,48 @@ where
 ///
 /// Instances dissolve. Each contributes its child template's regions at the
 /// instance's path prefix, so N instances of one child yield N spawns of the
-/// same shared defs with per-instance wiring. `cache` must be the cache the
-/// template derived against.
+/// same shared defs with per-instance wiring. Use the cache passed to
+/// [`derive_template`]. If calling [`DefCache::retain_reachable`] in between,
+/// include [`GraphTemplate::child_variants`] of this template among the roots.
 pub fn instantiate(template: &GraphTemplate, cache: &DefCache) -> Vec<ResolvedPart> {
     let mut out = Vec::new();
     instantiate_into(template, cache, &[], &[], &mut out);
     out
+}
+
+fn resolve_bindings(
+    region: &TemplateRegion,
+    absolute: impl Fn(&[usize]) -> Vec<usize>,
+) -> Bindings {
+    Bindings {
+        params: region
+            .params
+            .iter()
+            .map(|b| ParamBinding {
+                node_path: absolute(&b.node_path),
+                key: b.key.clone(),
+                ..*b
+            })
+            .collect(),
+        monitors: region
+            .monitors
+            .iter()
+            .map(|b| ScopeOutBinding {
+                node_path: absolute(&b.node_path),
+                ..*b
+            })
+            .collect(),
+        gains: region.gains.clone(),
+        buffers: region
+            .buffers
+            .iter()
+            .map(|b| BufferBinding {
+                node_path: absolute(&b.node_path),
+                source: b.source.clone(),
+                ..*b
+            })
+            .collect(),
+    }
 }
 
 /// The recursive splice. Returns this template's outlet table with absolute
@@ -1000,11 +1055,7 @@ fn instantiate_into(
     // Per template-local instance path, its child's absolutized outlet table.
     let mut inst_outlets: HashMap<Vec<usize>, Vec<Vec<(BusKey, usize)>>> = HashMap::new();
 
-    let prefixed = |p: &[usize]| -> Vec<usize> {
-        let mut abs = prefix.to_vec();
-        abs.extend_from_slice(p);
-        abs
-    };
+    let prefixed = |p: &[usize]| [prefix, p].concat();
     // Absolutize a template-local key. `InstOut` resolves through the named
     // instance's child outlet table. Writers precede readers in part order,
     // so the entry exists by the time a reader needs it. A sourceless outlet
@@ -1051,36 +1102,11 @@ fn instantiate_into(
                     unit: b.unit,
                     param: b.param,
                 };
-                out.push(ResolvedPart {
+                let bindings = resolve_bindings(r, prefixed);
+                out.push(with_bindings!(ResolvedPart {
                     key,
                     sig: r.sig,
                     def: Arc::clone(&r.def),
-                    params: r
-                        .params
-                        .iter()
-                        .map(|b| ParamBinding {
-                            node_path: prefixed(&b.node_path),
-                            key: b.key.clone(),
-                            index: b.index,
-                        })
-                        .collect(),
-                    monitors: r
-                        .monitors
-                        .iter()
-                        .map(|m| ScopeOutBinding {
-                            node_path: prefixed(&m.node_path),
-                            ..m.clone()
-                        })
-                        .collect(),
-                    gains: r.gains.clone(),
-                    buffers: r
-                        .buffers
-                        .iter()
-                        .map(|b| BufferBinding {
-                            node_path: prefixed(&b.node_path),
-                            ..b.clone()
-                        })
-                        .collect(),
                     bus_writes: r.bus_writes.iter().map(abs_bus).collect(),
                     bus_reads: r.bus_reads.iter().map(abs_bus).collect(),
                     shapes: r
@@ -1088,7 +1114,8 @@ fn instantiate_into(
                         .iter()
                         .map(|((path, port), shape)| ((prefixed(path), *port), *shape))
                         .collect(),
-                });
+                    ..bindings
+                }));
             }
             Part::Instance(ip) => {
                 let child = cache

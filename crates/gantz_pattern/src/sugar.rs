@@ -210,6 +210,17 @@ mod tests {
         assert_eq!(PatternSugar.read_bare("pmini"), Some(empty));
     }
 
+    #[test]
+    fn stored_spans_round_trip_without_snapping_or_clamping() {
+        for (keyword, tag) in [
+            (pplot::KEYWORD, Pplot::TAG),
+            (ptimeline::KEYWORD, Ptimeline::TAG),
+        ] {
+            let text = format!("({keyword} #:start -1/7 #:end 8/7)");
+            assert_eq!(PatternSugar.write_spec(tag, &read(&text)), Some(text));
+        }
+    }
+
     // The keyed nodes round-trip through read and write, and read bare as
     // an empty key.
     #[test]

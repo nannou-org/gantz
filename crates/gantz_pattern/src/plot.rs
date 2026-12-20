@@ -15,6 +15,7 @@
 //! strings and symbols. Map and list values split into one channel per key
 //! or index, stacked in one plot or expanded into one plot each.
 
+use crate::controls::{self, KeyColor, SUMMARY, Start, hrow, number, row};
 use gantz_core::datum;
 use gantz_core::steel::gc::Gc;
 use gantz_core::steel::rerrs::ErrorKind;
@@ -23,9 +24,7 @@ use gantz_core::steel::{SteelErr, SteelVal};
 use gantz_core::vm::SteelModule;
 use gantz_format::{Datum, FormatError, SugarArgs};
 use gantz_nodedef::{ExprArgs, Meta, NodeDef, Resize, Row, SocketDoc, View};
-use gantz_ui::{
-    At, BindPath, Bound, Button, Choice, Color, Dialer, Edit, Element, Field, Label, Rgba,
-};
+use gantz_ui::{At, BindPath, Bound, Choice, Dialer, Edit, Element, Field, Rgba};
 use num_rational::Ratio;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -70,15 +69,6 @@ pub(crate) enum ValueLayout {
     Stack,
     /// One plot per channel, in key order.
     Expand,
-}
-
-/// A colour for the channel whose key text matches `key`.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub(crate) struct KeyColor {
-    /// A map key's text, or a list index in decimal.
-    pub(crate) key: String,
-    /// The channel colour.
-    pub(crate) color: [u8; 4],
 }
 
 /// The body appearance of a plot.
@@ -151,11 +141,11 @@ struct PlotData {
 /// How the figures of a plot draw, as `pat/plot-figures` reads it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Conf {
-    pub(crate) layout: ValueLayout,
-    pub(crate) color: Option<String>,
-    pub(crate) key_colors: Vec<(String, String)>,
-    pub(crate) y_min: Option<f64>,
-    pub(crate) y_max: Option<f64>,
+    layout: ValueLayout,
+    color: Option<String>,
+    key_colors: Vec<(String, String)>,
+    y_min: Option<f64>,
+    y_max: Option<f64>,
 }
 
 /// The keyword of the plot node, also its name in the palette.
@@ -176,18 +166,10 @@ pub const MODULE: SteelModule = SteelModule::new(
 const EDGE_PAD: f64 = 4.0;
 /// The fraction of a lane's height left as a gap above and below its boxes.
 const LANE_GAP: f64 = 0.1;
-/// The step of the grid that span bounds snap to, in cycles.
-pub(crate) const SPAN_STEP: Ratio<i64> = Ratio::new_raw(1, 1920);
-/// The colour of a new key colour when the look follows the theme. A node
-/// definition does not see the theme, so it is a grey that shows on light and
-/// dark themes.
-pub(crate) const KEY_COLOR: [u8; 4] = [128, 128, 128, 255];
 /// The key of the plot data in the state of the node.
 const DATA: &str = "data";
 /// The key of the figures in the state of the node.
 const FIGURES: &str = "figures";
-/// The key of the summary of the events in the state of the node.
-const SUMMARY: &str = "summary";
 
 impl Res {
     /// The default fixed slice count.
@@ -218,6 +200,18 @@ impl Look {
 }
 
 impl Conf {
+    pub(crate) fn new(layout: ValueLayout, color: Option<[u8; 4]>, keys: &[KeyColor]) -> Self {
+        Self {
+            layout,
+            color: color.map(|c| Rgba(c).hex()),
+            key_colors: keys
+                .iter()
+                .map(|kc| (kc.key.clone(), Rgba(kc.color).hex()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     /// The conf as a quoted Steel datum, for `pat/plot-figures`.
     pub(crate) fn expr(&self) -> String {
         let text = |t: &Option<String>| t.as_ref().map_or("#f".to_string(), |t| format!("{t:?}"));
@@ -245,15 +239,9 @@ impl Pplot {
     /// How the figures of the node draw.
     fn conf(&self) -> Conf {
         Conf {
-            layout: self.layout,
-            color: self.look.color.map(|c| Rgba(c).hex()),
-            key_colors: self
-                .key_colors
-                .iter()
-                .map(|kc| (kc.key.clone(), Rgba(kc.color).hex()))
-                .collect(),
             y_min: self.look.y_min.map(f64::from),
             y_max: self.look.y_max.map(f64::from),
+            ..Conf::new(self.layout, self.look.color, &self.key_colors)
         }
     }
 
@@ -261,16 +249,8 @@ impl Pplot {
     fn apply(&mut self, edit: &str, value: &Datum) -> bool {
         let before = self.clone();
         match (edit, value) {
-            ("start", v) => {
-                if let Some(r) = number(v).and_then(crate::mini::snap) {
-                    self.start = r;
-                    self.end = self.end.max(r + SPAN_STEP);
-                }
-            }
-            ("end", v) => {
-                if let Some(r) = number(v).and_then(crate::mini::snap) {
-                    self.end = r.max(self.start + SPAN_STEP);
-                }
+            ("start" | "end", _) => {
+                controls::edit_span(&mut self.start, &mut self.end, Start::Any, edit, value)
             }
             ("res-mode", Datum::Str(mode)) => match (mode.as_str(), self.res) {
                 ("fixed", Res::Fit(_)) => self.res = Res::Fixed(Res::DEFAULT_FIXED),
@@ -293,29 +273,15 @@ impl Pplot {
                 "expand" => self.layout = ValueLayout::Expand,
                 _ => (),
             },
-            ("color", Datum::Str(c)) => {
-                self.look.color = Rgba::parse(c).map(|c| c.0).or(self.look.color)
-            }
-            ("color", _) => self.look.color = None,
             ("y-min", v) => self.look.y_min = number(v).map(|n| n as f32),
             ("y-max", v) => self.look.y_max = number(v).map(|n| n as f32),
-            (edit, v) => {
-                let new = self.look.color.unwrap_or(KEY_COLOR);
-                if !edit_key_colors(&mut self.key_colors, new, edit, v) {
-                    return false;
-                }
-            }
+            _ => controls::edit_colors(&mut self.look.color, &mut self.key_colors, edit, value),
         }
         *self != before
     }
 
     /// The rows of the node inspector.
     fn rows(&self) -> Vec<Row> {
-        let row = |label: &str, ui: Element, lines: usize| Row {
-            label: label.into(),
-            ui,
-            lines: lines as u32,
-        };
         let res = match self.res {
             Res::Fixed(n) => Dialer {
                 on: Some(Edit("res".into())),
@@ -369,17 +335,6 @@ impl Pplot {
             ],
             ..Choice::default()
         };
-        let keys = key_color_rows(&self.key_colors);
-        let n_keys = keys.len();
-        let span = |edit: &str, value: Ratio<i64>, tip: &str| {
-            Element::Dialer(Dialer {
-                on: Some(Edit(edit.into())),
-                value: Some(to_f64(value)),
-                step: Some(1.0 / 16.0),
-                tip: Some(tip.into()),
-                ..Dialer::default()
-            })
-        };
         let bound = |edit: &str, value: Option<f32>, label: &str| {
             Element::Bound(Bound {
                 on: Some(Edit(edit.into())),
@@ -398,31 +353,14 @@ impl Pplot {
             })
         };
         vec![
-            row(
-                "state",
-                Element::Label(Label {
-                    text: "0 events".into(),
-                    bind: Some(BindPath(vec![])),
-                    at: Some(At(vec![SUMMARY.into()])),
-                    ..Label::default()
-                }),
-                1,
-            ),
-            row(
-                "span",
-                hrow(vec![
-                    span("start", self.start, "start, in cycles"),
-                    span("end", self.end, "end, in cycles"),
-                ]),
-                1,
-            ),
+            controls::summary_row(),
+            controls::span_row(self.start, self.end, "start, in cycles", "end, in cycles"),
             row(
                 "res",
                 hrow(vec![Element::Choice(res_mode), Element::Dialer(res)]),
-                1,
             ),
-            row("values", Element::Choice(layout), 1),
-            row("keys", vcol(keys), n_keys),
+            row("values", Element::Choice(layout)),
+            controls::keys_row(&self.key_colors),
             row(
                 "margin",
                 Element::Toggle(gantz_ui::Toggle {
@@ -432,26 +370,14 @@ impl Pplot {
                     ),
                     ..gantz_ui::Toggle::default()
                 }),
-                1,
             ),
-            row(
-                "colour",
-                Element::Color(Color {
-                    on: Some(Edit("color".into())),
-                    value: self.look.color.map(Rgba),
-                    theme: true,
-                    tip: Some("the line/bar colour".into()),
-                    ..Color::default()
-                }),
-                1,
-            ),
+            controls::color_row(self.look.color, "the line/bar colour"),
             row(
                 "range",
                 hrow(vec![
                     bound("y-min", self.look.y_min, "minimum"),
                     bound("y-max", self.look.y_max, "maximum"),
                 ]),
-                1,
             ),
             row(
                 "display",
@@ -464,7 +390,6 @@ impl Pplot {
                         "show a crosshair and value readout on hover",
                     ),
                 ]),
-                1,
             ),
         ]
     }
@@ -899,112 +824,6 @@ fn panel(span: [f64; 2], chans: &[(&ChannelKey, &Channel)], titled: bool, conf: 
     form("panel", attrs, figs)
 }
 
-/// The controls that edit `keys`: a name, a colour and a remove button for
-/// each key colour, then a button that adds one. [`edit_key_colors`] applies
-/// their edits.
-pub(crate) fn key_color_rows(keys: &[KeyColor]) -> Vec<Element> {
-    let row = |(i, kc): (usize, &KeyColor)| {
-        hrow(vec![
-            Element::TextInput(gantz_ui::TextInput {
-                on: Some(Edit(format!("key-name-{i}"))),
-                value: Some(kc.key.clone()),
-                hint: Some("key".into()),
-                ..gantz_ui::TextInput::default()
-            }),
-            Element::Color(Color {
-                on: Some(Edit(format!("key-color-{i}"))),
-                value: Some(Rgba(kc.color)),
-                theme: false,
-                tip: Some("the channel colour".into()),
-                ..Color::default()
-            }),
-            Element::Button(Button {
-                on: Some(Edit(format!("key-remove-{i}"))),
-                label: Some("x".into()),
-                tip: Some("remove this key colour".into()),
-                ..Button::default()
-            }),
-        ])
-    };
-    let add = Element::Button(Button {
-        on: Some(Edit("key-add".into())),
-        label: Some("+".into()),
-        tip: Some("colour a map key or list index".into()),
-        ..Button::default()
-    });
-    keys.iter().enumerate().map(row).chain([add]).collect()
-}
-
-/// Applies `edit` with `value` to `keys` when it is an edit of
-/// [`key_color_rows`]. A key that the edit adds takes the colour `new`. Gives
-/// whether `edit` was one of those edits.
-pub(crate) fn edit_key_colors(
-    keys: &mut Vec<KeyColor>,
-    new: [u8; 4],
-    edit: &str,
-    value: &Datum,
-) -> bool {
-    if edit == "key-add" {
-        keys.push(KeyColor {
-            key: String::new(),
-            color: new,
-        });
-        return true;
-    }
-    let Some((what, ix)) = edit.rsplit_once('-') else {
-        return false;
-    };
-    let Some(ix) = ix.parse::<usize>().ok().filter(|&i| i < keys.len()) else {
-        return false;
-    };
-    match (what, value) {
-        ("key-name", Datum::Str(key)) => keys[ix].key = key.clone(),
-        ("key-color", Datum::Str(c)) => {
-            if let Some(c) = Rgba::parse(c).map(|c| c.0) {
-                keys[ix].color = c;
-            }
-        }
-        ("key-remove", _) => {
-            keys.remove(ix);
-        }
-        _ => return false,
-    }
-    true
-}
-
-/// A row of elements.
-pub(crate) fn hrow(children: Vec<Element>) -> Element {
-    Element::Row(gantz_ui::Row {
-        gap: None,
-        align: None,
-        key: None,
-        children,
-    })
-}
-
-/// A column of elements.
-pub(crate) fn vcol(children: Vec<Element>) -> Element {
-    Element::Col(gantz_ui::Col {
-        gap: None,
-        align: None,
-        key: None,
-        children,
-    })
-}
-
-/// The number that a control sent.
-pub(crate) fn number(value: &Datum) -> Option<f64> {
-    match value {
-        Datum::F64(f) => Some(*f),
-        Datum::I64(i) => Some(*i as f64),
-        _ => None,
-    }
-}
-
-pub(crate) fn to_f64(r: Ratio<i64>) -> f64 {
-    *r.numer() as f64 / *r.denom() as f64
-}
-
 /// A figure form of numbers, with its colour and tip.
 fn figure(tag: &str, color: Option<&str>, tip: &str, nums: &[f64]) -> Datum {
     let mut attrs: Vec<Datum> = color_attr(color).into_iter().collect();
@@ -1305,12 +1124,17 @@ mod tests {
     #[test]
     fn span_edits_snap_and_order() {
         let mut p = Pplot::default();
-        assert!(p.apply("start", &Datum::F64(2.0)));
+        assert!(p.apply("start", &Datum::F64(2.0001)));
         assert_eq!(p.start, Ratio::from_integer(2));
-        assert_eq!(p.end, Ratio::from_integer(2) + SPAN_STEP);
+        assert_eq!(p.end, Ratio::from_integer(2) + controls::SPAN_STEP);
         assert!(!p.apply("end", &Datum::F64(0.5)));
         assert!(p.apply("end", &Datum::F64(3.0)));
         assert_eq!(p.end, Ratio::from_integer(3));
+        assert!(p.apply("start", &Datum::F64(-0.5)));
+        assert_eq!(p.start, Ratio::new(-1, 2));
+        assert_eq!(p.end, Ratio::from_integer(3));
+        assert!(p.apply("end", &Datum::I64(-1)));
+        assert_eq!(p.end, p.start + controls::SPAN_STEP);
     }
 
     /// Key colours add, rename, recolour and remove, and colour their

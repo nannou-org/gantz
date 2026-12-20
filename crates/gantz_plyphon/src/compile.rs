@@ -17,8 +17,8 @@ use self::region::{
     BusUnit, Endpoint, Feed, Regions, Source, Sources, part_order, resolved_sources,
 };
 use crate::dsp::{
-    BufferBinding, DspBuilder, Finished, GainRef, NodeDsp, ParamBinding, PortShapes,
-    ScopeOutBinding, Signal, ToNodeDsp, record_port_shapes, sum_signals,
+    DspBuilder, NodeDsp, PortShapes, Signal, ToNodeDsp, record_port_shapes, sum_signals,
+    with_bindings,
 };
 
 pub(crate) mod region;
@@ -93,25 +93,15 @@ pub struct RegionDerived {
     pub bus_reads: Vec<BusBinding>,
 }
 
-/// The output of [`derive_synthdef`]. It holds the synthdef plus the bindings
-/// the audio driver uses to bridge dsp node state and the running synth. A
-/// [`ParamBinding`] pushes a dsp node's live value to a synth param via
-/// `set_control`. A [`ScopeOutBinding`] routes a monitor's samples back into
-/// node state.
-pub struct Derived {
-    /// The compiled synth definition.
-    pub def: SynthDef,
-    /// One binding per control param, in param-index order.
-    pub params: Vec<ParamBinding>,
-    /// One binding per `~scopeout` monitor.
-    pub monitors: Vec<ScopeOutBinding>,
-    /// The fade gains that gate the def's whole output. The driver ramps them
-    /// on a crossfaded replacement.
-    pub gains: Vec<GainRef>,
-    /// One binding per buffer source in the def.
-    pub buffers: Vec<BufferBinding>,
-    /// The width and rate each dsp output port carried, for diagnostics.
-    pub shapes: PortShapes,
+with_bindings! {
+    /// The output of [`derive_synthdef`]. The driver uses the bindings to
+    /// push live node values to synth params and route samples back to monitors.
+    pub struct Derived {
+        /// The compiled synth definition.
+        pub def: SynthDef,
+        /// The width and rate each dsp output port carried, for diagnostics.
+        pub shapes: PortShapes,
+    }
 }
 
 /// Derive a [`SynthDef`] named `name` from a graph's DSP subgraph, fanning the
@@ -236,21 +226,12 @@ fn emit_nodes<N: ToNodeDsp>(
 }
 
 fn finish(builder: DspBuilder, shapes: PortShapes, name: impl Into<String>) -> Derived {
-    let Finished {
-        def,
-        params,
-        monitors,
-        gains,
-        buffers,
-    } = builder.finish(name);
-    Derived {
-        def,
-        params,
-        monitors,
-        gains,
-        buffers,
+    let finished = builder.finish(name);
+    with_bindings!(Derived {
+        def: finished.def,
         shapes,
-    }
+        ..finished
+    })
 }
 
 /// Whether `d` is a sink. Outputs, monitors and buffer writers are sinks.

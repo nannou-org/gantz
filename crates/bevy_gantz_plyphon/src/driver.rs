@@ -17,7 +17,7 @@ use gantz_plyphon::{
     describe_parts, flatten_from_registry, flatten_instance_children, instantiate,
 };
 use plyphon::{Controller, Nrt, StreamConsumer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 // `std::time::Instant` panics on `wasm32-unknown-unknown`. `web_time::Instant`
@@ -88,9 +88,10 @@ pub(super) struct HeadSynths {
     /// re-cued while the old `ScopeOut`, whose bufnum is baked into its def,
     /// can still write it.
     fading: Vec<FadingSynth>,
-    /// Memoised child templates, shared across heads and frames. Content
-    /// addressed, so entries stay valid for as long as their variant recurs.
+    /// Child templates shared across heads and frames.
     def_cache: DefCache,
+    /// Sweep once after all edits and closures in a frame.
+    def_cache_dirty: bool,
 }
 
 /// One open head's running synths. One per resolved part, in part-DAG
@@ -98,6 +99,8 @@ pub(super) struct HeadSynths {
 /// their node-tree order. Empty when the head's graph has no dsp sink.
 struct HeadParts {
     graph: ca::GraphAddr,
+    /// Direct child variants from the last successful derivation.
+    variants: HashSet<gantz_plyphon::VariantKey>,
     /// Re-run the structural sync next frame even though `graph` is current.
     /// A spawn failed transiently on a full command ring, or the engine
     /// failed to start a synth. See [`drop_failed_synths`]. Already-spawned
@@ -483,6 +486,7 @@ fn sync_scopes(scopes: &mut [ScopeSlot], vm: &mut Engine, samples: &mut Vec<f32>
 
 fn retire_head(controller: &mut Controller, state: &mut HeadSynths, entity: Entity) {
     if let Some(head) = state.heads.remove(&entity) {
+        state.def_cache_dirty = true;
         for synth in head.parts {
             fade_out(controller, state, entity, synth);
         }
@@ -495,6 +499,10 @@ fn sweep(controller: &mut Controller, state: &mut HeadSynths, now: Instant) {
     }
     state.bus_alloc.sweep(now);
     state.bufnum_alloc.sweep(now);
+    if std::mem::take(&mut state.def_cache_dirty) {
+        let roots = state.heads.values().flat_map(|head| &head.variants);
+        state.def_cache.retain_reachable(roots);
+    }
 }
 
 /// Read a bound param's current value and drain its queued `(time, value)`
@@ -615,6 +623,7 @@ fn park_head(state: &mut HeadSynths, entity: Entity, graph_ca: ca::GraphAddr) {
                 entity,
                 HeadParts {
                     graph: graph_ca,
+                    variants: HashSet::new(),
                     retry: false,
                     parts: Vec::new(),
                     muted: false,
@@ -677,10 +686,15 @@ where
 {
     let now = Instant::now();
     let resolve = |ca: &gantz_ca::ContentAddr| children.get(ca);
+    // A failed derivation may already have cached some children.
+    state.def_cache_dirty = true;
     let template_result = derive_template(graph, out_channels, &resolve, &mut state.def_cache);
     log::debug!("Derived synthdef template ({:?})", now.elapsed());
-    let mut derived: Vec<ResolvedPart> = match template_result {
-        Ok(template) => instantiate(&template, &state.def_cache),
+    let (mut derived, variants) = match template_result {
+        Ok(template) => (
+            instantiate(&template, &state.def_cache),
+            template.child_variants().cloned().collect(),
+        ),
         // No dsp sink to root any synthdef at. Fade every region out. Freeing
         // the defs now is safe, since a fading synth holds its own compiled copy.
         Err(gantz_plyphon::DeriveError::NoSink) => {
@@ -691,6 +705,7 @@ where
                 entity,
                 HeadParts {
                     graph: graph_ca,
+                    variants: HashSet::new(),
                     retry: false,
                     parts: Vec::new(),
                     muted,
@@ -778,6 +793,7 @@ where
         entity,
         HeadParts {
             graph: graph_ca,
+            variants,
             retry: transient_failure,
             parts,
             muted: prev_muted,

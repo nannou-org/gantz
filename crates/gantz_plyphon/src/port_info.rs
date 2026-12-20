@@ -368,28 +368,26 @@ where
 
 /// The shape of a reference output fed by the given concrete DSP `sources`.
 /// Paths are relative to the reference, which sits at root index `root_ix`.
-/// Derivation sums a multi-fed input, so the width is the widest summand and
-/// the rate is audio if any summand is audio, mirroring
-/// [`sum_signals`](crate::dsp::sum_signals) and
-/// [`signal_rate`](crate::signal_rate). `None` when no source has a recorded
-/// shape.
+/// Use the widest summand and the fastest rate, as in
+/// [`sum_signals`](crate::dsp::sum_signals) and [`signal_rate`](crate::signal_rate).
+/// Return `None` when no source has a recorded shape.
 fn sum_shape(
     shapes: &PortShapes,
     root_ix: usize,
     sources: &[(Vec<usize>, usize)],
 ) -> Option<PortShape> {
-    let mut found = sources.iter().filter_map(|(rel, port)| {
+    let found = sources.iter().filter_map(|(rel, port)| {
         let mut path = Vec::with_capacity(rel.len() + 1);
         path.push(root_ix);
         path.extend(rel);
         shapes.get(&(path, *port)).copied()
     });
-    let first = found.next()?;
-    Some(found.fold(first, |acc, s| PortShape {
+    found.reduce(|acc, s| PortShape {
         width: acc.width.max(s.width),
         rate: match (acc.rate, s.rate) {
             (Rate::Audio, _) | (_, Rate::Audio) => Rate::Audio,
-            (rate, _) => rate,
+            (Rate::Control, _) | (_, Rate::Control) => Rate::Control,
+            _ => Rate::Scalar,
         },
-    }))
+    })
 }

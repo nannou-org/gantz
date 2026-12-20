@@ -15,7 +15,7 @@ use crate::dsp::{BufferAccess, DspBuilder, NodeDsp, NodeRate, Signal, ToNodeDsp}
 use crate::param::{control_inputs_expr, param_name, params_state, plyphon_param};
 use crate::units::{Emit, In, UnitDesc, UnitRate, unit_desc};
 use crate::view::{
-    LAG, MAX_LAG, RATE, doc, edit_dialer, edit_rate, edit_secs, param_doc, param_row, rate_row, row,
+    LAG, MAX_LAG, RATE, doc, edit_dialer, edit_rate, param_doc, param_row, rate_row, row,
 };
 
 /// A node wrapping one plyphon unit generator, driven entirely by its
@@ -45,7 +45,7 @@ pub struct UnitNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rate: Option<NodeRate>,
     /// Per-hybrid-param smoothing lags in seconds, keyed by param name.
-    /// Absent means `0.0`, no smoothing. Entries never hold `0.0`.
+    /// Only finite positive lags are stored. Absence means no smoothing.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     lags: BTreeMap<String, f32>,
     /// Init-only structural values, keyed by name. Absent means the
@@ -67,9 +67,7 @@ struct UnitNodeWire {
     init: BTreeMap<String, f32>,
 }
 
-/// A [`UnitNode`] failed to deserialize. The cause is an unknown unit name,
-/// a lag or init key for a param that the descriptor does not have, or a
-/// rate that a fixed-rate row does not allow.
+/// An unknown unit name or invalid structural setting for a [`UnitNode`].
 #[derive(Debug)]
 pub struct InvalidUnitNode(String);
 
@@ -97,13 +95,6 @@ impl TryFrom<UnitNodeWire> for UnitNode {
         let Some(desc) = unit_desc(&unit) else {
             return Err(InvalidUnitNode(format!("unknown plyphon unit `{unit}`")));
         };
-        for name in lags.keys() {
-            if !desc.hybrid_params().any(|(n, _)| n == name) {
-                return Err(InvalidUnitNode(format!(
-                    "unit `{unit}` has no hybrid param `{name}` to lag"
-                )));
-            }
-        }
         for name in init.keys() {
             if desc.init_default(name).is_none() {
                 return Err(InvalidUnitNode(format!(
@@ -123,7 +114,6 @@ impl TryFrom<UnitNodeWire> for UnitNode {
         // Normalise. Entries at their defaults are represented by absence, so
         // hand-authored data cannot land on a non-canonical content address.
         let rate = rate.filter(|r| *r != desc.default_rate());
-        let lags = lags.into_iter().filter(|(_, lag)| *lag != 0.0).collect();
         let init = init
             .into_iter()
             .filter(|(name, v)| {
@@ -131,12 +121,16 @@ impl TryFrom<UnitNodeWire> for UnitNode {
                 v.to_bits() != default.to_bits()
             })
             .collect();
-        Ok(UnitNode {
+        let mut node = UnitNode {
             desc,
             rate,
-            lags,
+            lags: BTreeMap::new(),
             init,
-        })
+        };
+        for (name, lag) in lags {
+            node.try_set_lag(name, lag)?;
+        }
+        Ok(node)
     }
 }
 
@@ -197,15 +191,34 @@ impl UnitNode {
         self.lags.get(name).copied().unwrap_or(0.0)
     }
 
-    /// Set the `name`d hybrid param's smoothing lag. It is structural and
-    /// affects the content address, since it bakes a `LagControl` into the
-    /// synthdef. `0.0` removes the entry, the canonical no-lag form.
+    /// Set the smoothing lag of a hybrid param in seconds. A positive lag
+    /// bakes a `LagControl` into the synthdef and changes the content address.
+    /// Zero removes the entry. An unknown param or a negative or non-finite
+    /// lag leaves the node unchanged and logs a warning.
     pub fn set_lag(&mut self, name: &str, lag: f32) {
-        if lag == 0.0 {
-            self.lags.remove(name);
-        } else {
-            self.lags.insert(name.to_string(), lag);
+        if let Err(err) = self.try_set_lag(name.into(), lag) {
+            log::warn!("{err}");
         }
+    }
+
+    fn try_set_lag(&mut self, name: String, lag: f32) -> Result<(), InvalidUnitNode> {
+        let unit = self.unit();
+        if !self.desc.hybrid_params().any(|(n, _)| n == name) {
+            return Err(InvalidUnitNode(format!(
+                "unit `{unit}` has no hybrid param `{name}` to lag"
+            )));
+        }
+        if !lag.is_finite() || lag < 0.0 {
+            return Err(InvalidUnitNode(format!(
+                "unit `{unit}` needs a finite non-negative lag for `{name}`, got {lag}"
+            )));
+        }
+        if lag == 0.0 {
+            self.lags.remove(&name);
+        } else {
+            self.lags.insert(name, lag);
+        }
+        Ok(())
     }
 
     /// The `name`d init-only value, or the descriptor default when unset.
@@ -376,7 +389,11 @@ impl gantz_nodedef::NodeDef for UnitNode {
     fn edit(&self, edit: &str, value: &Datum) -> Option<Self> {
         let mut node = self.clone();
         if let Some(name) = edit.strip_prefix(LAG) {
-            node.set_lag(name, edit_secs(value, MAX_LAG)?);
+            let lag = value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)?
+                .min(MAX_LAG.into());
+            node.try_set_lag(name.into(), lag as f32).ok()?;
         } else if let Some(name) = edit.strip_prefix(INIT) {
             let value = value.as_f64().filter(|v| v.is_finite())? as f32;
             let value = match self.desc().emit {
@@ -707,9 +724,77 @@ mod tests {
     }
 
     #[test]
-    fn unknown_lag_and_init_keys_fail_to_deserialize() {
+    fn unknown_lag_and_init_keys_are_rejected() {
         assert!(ron::from_str::<UnitNode>(r#"(unit: "LPF", lags: {"nope": 0.1})"#).is_err());
         assert!(ron::from_str::<UnitNode>(r#"(unit: "LPF", init: {"nope": 0.1})"#).is_err());
+        let mut node = UnitNode::from_unit("LPF").unwrap();
+        node.set_lag("nope", 0.1);
+        assert_eq!(to_datum(&node).unwrap(), unit_datum("LPF", None));
+    }
+
+    fn sine_with_lag(lag: f32) -> Datum {
+        let lags = Datum::Map(vec![("freq".into(), Datum::F64(lag.into()))]);
+        Datum::Map(vec![
+            ("unit".into(), Datum::Str("SinOsc".into())),
+            ("lags".into(), lags),
+        ])
+    }
+
+    fn freq_control_lag(node: &UnitNode) -> Option<f32> {
+        let mut builder = DspBuilder::new(1);
+        node.ugens(&[0], &[], &mut builder);
+        let def = builder.finish("sine").def;
+        def.params
+            .iter()
+            .find(|p| p.name == "0/freq")
+            .expect("freq control")
+            .lag
+    }
+
+    #[test]
+    fn smoothing_lag_round_trips_and_zero_removes_it() {
+        let mut node = UnitNode::from_unit("SinOsc").unwrap();
+        node.set_lag("freq", 0.25);
+        let wire = sine_with_lag(0.25);
+        assert_eq!(to_datum(&node).unwrap(), wire);
+        let back: UnitNode = from_datum(wire).unwrap();
+        assert_eq!(back, node);
+        assert_eq!(freq_control_lag(&back), Some(0.25));
+
+        node.set_lag("freq", 0.0);
+        assert_eq!(to_datum(&node).unwrap(), unit_datum("SinOsc", None));
+        assert_eq!(from_datum::<UnitNode>(sine_with_lag(0.0)).unwrap(), node);
+        assert_eq!(freq_control_lag(&node), None);
+    }
+
+    #[test]
+    fn a_negative_edit_that_rounds_to_zero_cannot_clear_a_lag() {
+        use gantz_nodedef::NodeDef;
+        let node: UnitNode = from_datum(sine_with_lag(0.25)).unwrap();
+        let tiny = Datum::F64(-f64::MIN_POSITIVE);
+        assert!(node.edit("lag:freq", &tiny).is_none());
+        let cleared = node.edit("lag:freq", &Datum::F64(0.0)).unwrap();
+        assert_eq!(freq_control_lag(&cleared), None);
+    }
+
+    #[test]
+    fn invalid_lags_fail_to_decode_and_leave_existing_controls_unchanged() {
+        let mut node: UnitNode = from_datum(sine_with_lag(0.25)).unwrap();
+        for lag in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = from_datum::<UnitNode>(sine_with_lag(lag))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("SinOsc") && err.contains("freq") && err.contains("lag"),
+                "{err}"
+            );
+            assert!(
+                gantz_nodedef::NodeDef::edit(&node, "lag:freq", &Datum::F64(lag.into())).is_none()
+            );
+            node.set_lag("freq", lag);
+            assert_eq!(to_datum(&node).unwrap(), sine_with_lag(0.25));
+            assert_eq!(freq_control_lag(&node), Some(0.25));
+        }
     }
 
     #[test]

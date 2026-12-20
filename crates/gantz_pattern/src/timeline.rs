@@ -11,11 +11,12 @@
 //! The body of the node in a graph is the compact form of the timeline, and
 //! a pane of the node shows the timeline with its ruler.
 
-use crate::plot::{self, Conf, KeyColor, ValueLayout};
+use crate::controls::{self, KeyColor, Start, row};
+use crate::plot::{self, Conf, ValueLayout};
 use gantz_core::vm::SteelModule;
 use gantz_format::{Datum, FormatError, SugarArgs};
 use gantz_nodedef::{ExprArgs, Meta, NodeDef, Resize, Row, SocketDoc, View};
-use gantz_ui::{At, BindPath, Color, Dialer, Edit, Element, Label, Rgba};
+use gantz_ui::{At, BindPath, Dialer, Edit, Element};
 use num_rational::Ratio;
 use serde::{Deserialize, Serialize};
 
@@ -58,8 +59,6 @@ pub const MODULE: SteelModule =
 
 /// The key of the figures in the state of the node.
 const FIGURES: &str = "figures";
-/// The key of the summary of the events in the state of the node.
-const SUMMARY: &str = "summary";
 /// The key of the view map in the state of the node. See
 /// [`gantz_ui::Timeline`].
 const VIEW: &str = "view";
@@ -87,46 +86,25 @@ impl Ptimeline {
 
     /// How the figures of the node draw: one panel per channel.
     fn conf(&self) -> Conf {
-        Conf {
-            layout: ValueLayout::Expand,
-            color: self.color.map(|c| Rgba(c).hex()),
-            key_colors: self
-                .key_colors
-                .iter()
-                .map(|kc| (kc.key.clone(), Rgba(kc.color).hex()))
-                .collect(),
-            y_min: None,
-            y_max: None,
-        }
+        Conf::new(ValueLayout::Expand, self.color, &self.key_colors)
     }
 
     /// Applies the edit `edit` with `value`. Gives whether the node changed.
     fn apply(&mut self, edit: &str, value: &Datum) -> bool {
         let before = self.clone();
-        let count = |v: &Datum, max: u16| plot::number(v).map(|n| n.clamp(1.0, f64::from(max)));
+        let count = |v: &Datum, max: u16| controls::number(v).map(|n| n.clamp(1.0, f64::from(max)));
         match (edit, value) {
-            ("start", v) => {
-                if let Some(r) = plot::number(v).and_then(crate::mini::snap) {
-                    self.start = r.max(Ratio::from_integer(0));
-                    self.end = self.end.max(self.start + plot::SPAN_STEP);
-                }
-            }
-            ("end", v) => {
-                if let Some(r) = plot::number(v).and_then(crate::mini::snap) {
-                    self.end = r.max(self.start + plot::SPAN_STEP);
-                }
-            }
+            ("start" | "end", _) => controls::edit_span(
+                &mut self.start,
+                &mut self.end,
+                Start::NonNegative,
+                edit,
+                value,
+            ),
             ("name", Datum::Str(name)) => self.name = name.clone(),
             ("beats", v) => self.beats = count(v, Self::MAX_BEATS).map_or(self.beats, |n| n as u16),
             ("res", v) => self.res = count(v, Self::MAX_RES).map_or(self.res, |n| n as u16),
-            ("color", Datum::Str(c)) => self.color = Rgba::parse(c).map(|c| c.0).or(self.color),
-            ("color", _) => self.color = None,
-            (edit, v) => {
-                let new = self.color.unwrap_or(plot::KEY_COLOR);
-                if !plot::edit_key_colors(&mut self.key_colors, new, edit, v) {
-                    return false;
-                }
-            }
+            _ => controls::edit_colors(&mut self.color, &mut self.key_colors, edit, value),
         }
         *self != before
     }
@@ -147,24 +125,20 @@ impl Ptimeline {
 
     /// The rows of the node inspector.
     fn rows(&self) -> Vec<Row> {
-        let row = |label: &str, ui: Element, lines: usize| Row {
-            label: label.into(),
-            ui,
-            lines: lines as u32,
+        let count = |edit: &str, value: u16, max: u16, tip: &str| {
+            row(
+                edit,
+                Element::Dialer(Dialer {
+                    on: Some(Edit(edit.into())),
+                    value: Some(f64::from(value)),
+                    min: Some(1.0),
+                    max: Some(f64::from(max)),
+                    step: Some(1.0),
+                    tip: Some(tip.into()),
+                    ..Dialer::default()
+                }),
+            )
         };
-        let dialer = |edit: &str, value: f64, step: f64, max: Option<f64>, tip: &str| {
-            Element::Dialer(Dialer {
-                on: Some(Edit(edit.into())),
-                value: Some(value),
-                min: max.map(|_| 1.0),
-                max,
-                step: Some(step),
-                tip: Some(tip.into()),
-                ..Dialer::default()
-            })
-        };
-        let keys = plot::key_color_rows(&self.key_colors);
-        let n_keys = keys.len();
         vec![
             row(
                 "name",
@@ -175,72 +149,28 @@ impl Ptimeline {
                     tip: Some("the name of the tracks as a group, in the timeline pane".into()),
                     ..gantz_ui::TextInput::default()
                 }),
-                1,
             ),
-            row(
-                "state",
-                Element::Label(Label {
-                    text: "0 events".into(),
-                    bind: Some(BindPath(vec![])),
-                    at: Some(At(vec![SUMMARY.into()])),
-                    ..Label::default()
-                }),
-                1,
+            controls::summary_row(),
+            controls::span_row(
+                self.start,
+                self.end,
+                "start of the cycles that a new node shows",
+                "end of the cycles that a new node shows",
             ),
-            row(
-                "span",
-                plot::hrow(vec![
-                    dialer(
-                        "start",
-                        plot::to_f64(self.start),
-                        1.0 / 16.0,
-                        None,
-                        "start of the cycles that a new node shows",
-                    ),
-                    dialer(
-                        "end",
-                        plot::to_f64(self.end),
-                        1.0 / 16.0,
-                        None,
-                        "end of the cycles that a new node shows",
-                    ),
-                ]),
-                1,
-            ),
-            row(
+            count(
                 "beats",
-                dialer(
-                    "beats",
-                    f64::from(self.beats),
-                    1.0,
-                    Some(f64::from(Self::MAX_BEATS)),
-                    "beats that the grid divides each cycle into",
-                ),
-                1,
+                self.beats,
+                Self::MAX_BEATS,
+                "beats that the grid divides each cycle into",
             ),
-            row(
+            count(
                 "res",
-                dialer(
-                    "res",
-                    f64::from(self.res),
-                    1.0,
-                    Some(f64::from(Self::MAX_RES)),
-                    "slices a signal is sampled over",
-                ),
-                1,
+                self.res,
+                Self::MAX_RES,
+                "slices a signal is sampled over",
             ),
-            row("keys", plot::vcol(keys), n_keys),
-            row(
-                "colour",
-                Element::Color(Color {
-                    on: Some(Edit("color".into())),
-                    value: self.color.map(Rgba),
-                    theme: true,
-                    tip: Some("the colour of the tracks".into()),
-                    ..Color::default()
-                }),
-                1,
-            ),
+            controls::keys_row(&self.key_colors),
+            controls::color_row(self.color, "the colour of the tracks"),
         ]
     }
 }
@@ -333,7 +263,7 @@ impl NodeDef for Ptimeline {
     /// A view of the cycles of the fields that follows the playhead, with no
     /// figures yet. It wants a pull evaluation, as [`Self::sync_state`] does.
     fn init_state(&self) -> Option<Datum> {
-        let cycles = [self.start, self.end].map(|r| Datum::F64(plot::to_f64(r)));
+        let cycles = [self.start, self.end].map(|r| Datum::F64(controls::to_f64(r)));
         let mut view = Datum::Map(vec![
             (CYCLES.into(), Datum::Seq(cycles.into())),
             (PULL.into(), Datum::Bool(true)),
@@ -507,6 +437,35 @@ mod tests {
         assert_eq!(node.sync_state(&Datum::Seq(vec![])), node.init_state());
     }
 
+    #[test]
+    fn span_edits_keep_a_grid_step_and_clamp_the_start() {
+        let mut p = Ptimeline::default();
+        assert!(p.apply("start", &Datum::F64(5.0001)));
+        assert_eq!(p.start, Ratio::from_integer(5));
+        let end = p.start + controls::SPAN_STEP;
+        assert_eq!(p.end, end);
+        assert!(p.apply("start", &Datum::F64(-0.5)));
+        assert_eq!(p.start, Ratio::from_integer(0));
+        assert_eq!(p.end, end);
+        assert!(p.apply("end", &Datum::I64(-1)));
+        assert_eq!(p.end, controls::SPAN_STEP);
+    }
+
+    #[test]
+    fn key_colours_survive_a_theme_reset_and_reload() {
+        let mut p = Ptimeline::default();
+        assert!(p.apply("color", &Datum::Str("#2277ff80".into())));
+        assert!(p.apply("key-add", &Datum::Null));
+        assert!(p.apply("key-name-0", &Datum::Str("sn".into())));
+        assert!(p.apply("color", &Datum::Null));
+        let restored: Ptimeline = gantz_format::from_datum(tagged(&p).unwrap()).unwrap();
+        assert_eq!(restored, p);
+        assert_eq!(
+            restored.conf().expr(),
+            r##"(quote (expand #f (("sn" "#2277ff80")) #f #f))"##
+        );
+    }
+
     /// Edits clamp, and an unknown edit changes nothing.
     #[test]
     fn edits_clamp() {
@@ -515,13 +474,8 @@ mod tests {
         assert_eq!(edit("beats", 3.0).unwrap().beats, 3);
         assert_eq!(edit("beats", 0.0).unwrap().beats, 1);
         assert_eq!(edit("res", 1e9).unwrap().res, Ptimeline::MAX_RES);
-        assert_eq!(edit("end", -1.0).unwrap().end, plot::SPAN_STEP);
         assert!(edit("beats", 4.0).is_none());
         assert!(edit("nope", 1.0).is_none());
-        assert_eq!(
-            node.edit("key-add", &Datum::Null).unwrap().key_colors.len(),
-            1
-        );
     }
 
     /// The name of the group reaches the element and the keyword form. An

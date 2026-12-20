@@ -16,6 +16,7 @@
 //! schedules, and a control input such as a synth parameter sets each value
 //! at its time.
 
+mod controls;
 pub mod mini;
 pub mod node;
 pub mod plot;

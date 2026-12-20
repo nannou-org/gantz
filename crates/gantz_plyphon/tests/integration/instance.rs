@@ -2,6 +2,7 @@
 //! composition, the shared synthdefs for nested-graph refs.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gantz_core::edge::Edge;
 use gantz_core::node::graph::Graph;
@@ -9,12 +10,14 @@ use gantz_plyphon::flatten::{Flat, RefKind, flatten};
 use gantz_plyphon::instance::{
     BusKey, DefCache, GraphTemplate, Part, ResolvedPart, derive_template, instantiate,
 };
-use gantz_plyphon::{Bus, DeriveError, NodeDsp, Out, Pack, ToNodeDsp, UnitNode};
+use gantz_plyphon::{Buffer, Bus, DeriveError, NodeDsp, Out, Pack, ScopeOut, ToNodeDsp, UnitNode};
 
 /// A minimal erased node enum, standing in for the app's `Box<dyn Node>`.
 #[derive(Clone)]
 enum N {
     Unit(UnitNode),
+    Buffer(Buffer),
+    ScopeOut(ScopeOut),
     Out(Out),
     Pack(Pack),
     Bus(Bus),
@@ -29,6 +32,8 @@ impl ToNodeDsp for N {
     fn to_node_dsp(&self) -> Option<&dyn NodeDsp> {
         match self {
             N::Unit(u) => Some(u),
+            N::Buffer(b) => Some(b),
+            N::ScopeOut(s) => Some(s),
             N::Out(o) => Some(o),
             N::Pack(p) => Some(p),
             N::Bus(b) => Some(b),
@@ -174,35 +179,73 @@ fn no_instances_delegates_to_derive_synthdefs() {
 }
 
 #[test]
-fn two_instances_share_one_variant() {
-    // The parent holds two instances of the same sine-producing child. Each
-    // child has its own `~out`, so each instance is a sink. Both share one
-    // VariantKey, since they have the same child and no inlets or outlets.
-    // The DefCache holds one entry and both resolved parts name the same def.
-    let map = HashMap::from([(ca(1), sine_out_child())]);
+fn two_instances_share_one_variant_with_independent_bindings() {
+    let mut child = Graph::default();
+    let buffer = child.add_node(N::Buffer(Buffer::default()));
+    let player = child.add_node(N::Unit(UnitNode::from_unit("PlayBuf").unwrap()));
+    let scope = child.add_node(N::ScopeOut(ScopeOut::default()));
+    let out = child.add_node(N::Out(Out::default()));
+    for (src, dst) in [(buffer, player), (player, scope), (player, out)] {
+        child.add_edge(src, dst, Edge::new(0.into(), 0.into()));
+    }
+    let map = HashMap::from([(ca(1), child)]);
     let mut g = Graph::<N>::default();
     let _r0 = g.add_node(N::Ref(ca(1), 0, 0));
     let _r1 = g.add_node(N::Ref(ca(1), 0, 0));
 
     let (template, cache) = derive(&g, &map).expect("derive");
     assert_eq!(cache.len(), 1, "two instances share one variant");
-    assert_eq!(instances(&template).len(), 2, "two instance parts");
-
+    let instances = instances(&template);
+    assert_eq!(instances.len(), 2);
+    let child = cache.get(&instances[0].variant).unwrap();
+    let relative = regions(&child)[0];
     let resolved = instantiate(&template, &cache);
     assert_eq!(resolved.len(), 2, "each instance spawns the child's region");
-    assert_eq!(
-        resolved[0].def.name, resolved[1].def.name,
-        "both instances share one installed def",
-    );
     assert_ne!(resolved[0].key, resolved[1].key, "distinct identities");
-    let paths: Vec<_> = resolved
-        .iter()
-        .map(|p| p.params[0].node_path.clone())
-        .collect();
-    assert!(
-        paths.contains(&vec![0, 0]) && paths.contains(&vec![1, 0]),
-        "bindings carry absolute instance-prefixed paths: {paths:?}",
-    );
+    for (instance, part) in instances.iter().zip(&resolved) {
+        assert!(Arc::ptr_eq(&part.def, &relative.def));
+        let prefix = instance.path[0];
+        assert_eq!(part.params.len(), relative.params.len());
+        for (param, local) in part.params.iter().zip(&relative.params) {
+            assert_eq!(param.node_path, [prefix, local.node_path[0]]);
+            assert_eq!(param.index, local.index);
+            assert_eq!(param.key, local.key);
+        }
+        assert_eq!(part.monitors[0].node_path, [prefix, scope.index()]);
+        assert_eq!(part.buffers[0].node_path, [prefix, buffer.index()]);
+        assert_eq!(part.gains[0].index, relative.gains[0].index);
+        assert_eq!(part.gains[0].sink, relative.gains[0].sink);
+        assert_eq!(part.gains[0].lag, relative.gains[0].lag);
+    }
+    for node in [player, out] {
+        assert!(
+            relative
+                .params
+                .iter()
+                .any(|p| p.node_path == [node.index()])
+        );
+    }
+    assert_eq!(relative.monitors[0].node_path, [scope.index()]);
+    assert_eq!(relative.buffers[0].node_path, [buffer.index()]);
+}
+
+#[test]
+fn repeated_child_edits_only_keep_reachable_variants() {
+    let mut cache = DefCache::new();
+    let mut peak = 0;
+    for edit in 1..=u8::MAX {
+        let mut head = Graph::default();
+        head.add_node(N::Ref(ca(edit), 0, 0));
+        let map = HashMap::from([(ca(edit), sine_out_child())]);
+        let flat = flatten_with(&head, &map);
+        let children = flat_children(&map);
+        let template = derive_template(&flat, 1, &|c| children.get(c), &mut cache).unwrap();
+        peak = peak.max(cache.len());
+        cache.retain_reachable(template.child_variants());
+        assert_eq!(cache.len(), 1, "after edit {edit}");
+        assert_eq!(instantiate(&template, &cache).len(), 1);
+    }
+    assert_eq!(peak, 2, "only the old and new variants before reclamation");
 }
 
 #[test]
@@ -613,7 +656,9 @@ fn recursive_instantiate_prefixes_paths() {
     let mut g = Graph::<N>::default();
     let i1 = g.add_node(N::Ref(ca(1), 0, 0));
 
-    let (template, cache) = derive(&g, &map).expect("derive");
+    let (template, mut cache) = derive(&g, &map).expect("derive");
+    cache.retain_reachable(template.child_variants());
+    assert_eq!(cache.len(), 2, "retaining A also retains B");
     let resolved = instantiate(&template, &cache);
     assert_eq!(resolved.len(), 1, "one resolved part: B's region via A");
     let part = &resolved[0];

@@ -300,33 +300,34 @@ fn dangling_ref_is_control() {
     assert!(!info.signal_outputs.contains_key(&(r.index(), 0)));
 }
 
-/// A multi-fed reference outlet sums its sources' shapes as derivation does.
-/// The width is the widest summand and audio rate dominates.
 #[test]
 fn multi_fed_ref_outlet_sums_shapes() {
     let mut registry = gantz_ca::Registry::default();
-
-    // The child has two sources feeding the one outlet.
     let mut child: Graph<N> = Graph::default();
     let a = child.add_node(sinosc());
     let b = child.add_node(lag());
+    let c = child.add_node(sinosc());
     let o = child.add_node(N::Outlet);
-    child.add_edge(a, o, Edge::new(0.into(), 0.into()));
-    child.add_edge(b, o, Edge::new(0.into(), 0.into()));
+    for source in [a, b, c] {
+        child.add_edge(source, o, Edge::new(0.into(), 0.into()));
+    }
     let ca = commit(&mut registry, child);
 
     let mut g: Graph<N> = Graph::default();
     let r = g.add_node(N::Ref(Ref::new(ca)));
+    let reified = reify_all(&registry);
+    let output =
+        |shapes: &PortShapes| root_port_info(&g, &reified, shapes).signal_outputs[&(r.index(), 0)];
+    assert_eq!(output(&PortShapes::new()), None);
 
-    let shapes = shapes([
-        (&[0, 0], 0, shape(2, Rate::Control)),
-        (&[0, 1], 0, shape(1, Rate::Audio)),
-    ]);
-    let info = root_port_info(&g, &reify_all(&registry), &shapes);
-    assert_eq!(
-        info.signal_outputs.get(&(r.index(), 0)),
-        Some(&Some(shape(2, Rate::Audio))),
-    );
+    let scalar = shape(4, Rate::Scalar);
+    let control = shape(2, Rate::Control);
+    for (first, second) in [(scalar, control), (control, scalar)] {
+        let mut known = shapes([(&[0, 0], 0, first), (&[0, 1], 0, second)]);
+        assert_eq!(output(&known), Some(shape(4, Rate::Control)));
+        known.insert((vec![0, 2], 0), shape(1, Rate::Audio));
+        assert_eq!(output(&known), Some(shape(4, Rate::Audio)));
+    }
 }
 
 /// A reference output that its graph wires straight from an inlet carries
