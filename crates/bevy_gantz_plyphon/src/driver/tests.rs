@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 mod buffers;
 mod instances;
+mod params;
 mod spawn;
 mod sync;
 

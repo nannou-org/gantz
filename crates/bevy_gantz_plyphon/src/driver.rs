@@ -43,8 +43,7 @@ const MAX_SPAWN_RETRIES: u32 = 2;
 /// The engine's control ring holds 1024 commands and only drains at audio
 /// callbacks. This flood guard keeps a burst, such as a huge pattern window
 /// or an absurd tick rate, from starving spawns, fades and everything else
-/// sharing the ring. Surplus updates are dropped with each param still
-/// landing on its final value. See [`gantz_plyphon::backend::schedule_batch`].
+/// sharing the ring. Retry missed final values under the same budget.
 const MAX_SCHED_PER_FRAME: usize = 256;
 
 /// Frames per chunk in a `~scopeout`'s scope stream. One plyphon block.
@@ -212,8 +211,11 @@ struct ParamSlot {
     key: Option<String>,
     /// The param's index within the synth.
     index: usize,
-    /// The last value pushed via `set_control`. `None` until first applied.
+    /// The last accepted final value. `None` if the synth state is unknown.
     last: Option<f32>,
+    /// Retry the current VM value at this time if no new automation arrives.
+    /// An immediate retry could run before an already queued intermediate value.
+    retry_at: Option<u64>,
 }
 
 /// A `~scopeout`'s live scope stream. Every sample of its dsp input arrives
@@ -322,8 +324,7 @@ pub(super) fn drive_synths(
     if sched_dropped > 0 {
         log::warn!(
             "bevy_gantz_plyphon: dropped {sched_dropped} timestamped param \
-             updates (budget {MAX_SCHED_PER_FRAME}/frame); each param still \
-             lands on its final value",
+             updates (budget {MAX_SCHED_PER_FRAME}/frame)",
         );
     }
 
@@ -427,27 +428,35 @@ fn sync_params(
             continue;
         };
         let value = value as f32;
-        if pending.is_empty() {
-            if slot.last.map(f32::to_bits) == Some(value.to_bits()) {
+        let mut batch: Vec<_> = pending
+            .into_iter()
+            .map(|(t, v)| (osc(t + lead), v as f32))
+            .collect();
+        if batch.is_empty()
+            && let Some(when) = slot.retry_at
+        {
+            if *budget == 0 {
                 continue;
             }
-            if let Err(e) = backend.set_control(node_id, slot.index, value) {
-                log::error!("bevy_gantz_plyphon: set_control failed: {e:?}");
-            }
-        } else {
-            let batch: Vec<(u64, f32)> = pending
-                .into_iter()
-                .map(|(t, v)| (osc(t + lead), v as f32))
-                .collect();
-            dropped += gantz_plyphon::backend::schedule_batch(
+            batch.push((when, value));
+        }
+        if let Some(&(when, final_value)) = batch.last() {
+            let report = gantz_plyphon::backend::schedule_batch_report(
                 &mut backend,
                 node_id,
                 slot.index,
                 &batch,
                 budget,
             );
+            dropped += report.dropped;
+            slot.last = report.final_accepted.then_some(final_value);
+            slot.retry_at = (!report.final_accepted).then_some(when);
+        } else if slot.last.map(f32::to_bits) != Some(value.to_bits()) {
+            match backend.set_control(node_id, slot.index, value) {
+                Ok(()) => slot.last = Some(value),
+                Err(e) => log::error!("bevy_gantz_plyphon: set_control failed: {e:?}"),
+            }
         }
-        slot.last = Some(value);
     }
     dropped
 }
@@ -1078,6 +1087,7 @@ fn initial_params(
                 key: b.key,
                 index: b.index,
                 last,
+                retry_at: None,
             }
         })
         .collect();
