@@ -19,6 +19,9 @@
 
 use num_rational::Ratio;
 
+/// Steps per cycle, as in `pat//grid`.
+pub(crate) const GRID: i64 = 1920;
+
 /// Characters that terminate a word and stand alone as tokens.
 const SPECIALS: &str = "[]<>(),*/@~";
 
@@ -283,7 +286,7 @@ pub(crate) fn parse_number(word: &str) -> Option<Ratio<i64>> {
 /// `pat/rationalize`. `None` for a non-finite float.
 pub(crate) fn snap(f: f64) -> Option<Ratio<i64>> {
     f.is_finite()
-        .then(|| Ratio::new((f * 1920.0).round() as i64, 1920))
+        .then(|| Ratio::new((f * GRID as f64).round() as i64, GRID))
 }
 
 #[cfg(test)]
