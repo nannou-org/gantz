@@ -4,16 +4,20 @@
 //!
 //! - Whitespace-separated steps fill a cycle. `~` is a rest.
 //! - `[a b]` nests a subsequence in one step. `[a, b]` stacks sequences.
-//! - `<a b>` alternates its steps across cycles.
+//! - `<a b>` alternates its steps across cycles. A weight holds a step
+//!   for that many cycles.
 //! - `{a b c, d e}` stacks sequences as a polymeter. Each plays at the
-//!   step rate of the first. `{a b c}%8` plays 8 steps per cycle instead.
+//!   step rate of the first. `{a b c}%8` plays 8 steps per cycle instead,
+//!   and `{a b c}%<4 8>` takes the step count from a pattern.
 //! - `a*2` and `a/2` speed a step up or down.
 //! - `a@3` weights a step and `_` extends the previous step.
 //! - `a(3,8)` and `a(3,8,1)` apply a euclidean mask to the step. Each
 //!   argument is an integer or a pattern of integers, as in `a(<3 5>,8)`.
+//!   A negative count inverts the mask.
 //! - Atoms parse as numbers when possible, exact rationals like `3/4`
-//!   included. A `/` directly between digits stays in the number. Other
-//!   atoms are symbols. A symbol may hold a `:`, as in `bd:3`.
+//!   included. A `/` directly between the digits of a number stays in the
+//!   number. Other atoms are symbols. A symbol may hold a `:` after its
+//!   first character, as in `bd:3`.
 //!
 //! Parsing happens at graph compile time in the `pat.mini` node, so the
 //! runtime never tokenizes. [`steel_src`] returns combinator source for
@@ -50,9 +54,11 @@ fn tokenize(src: &str) -> Option<Vec<Tok>> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        // A / directly between digits stays inside the number token.
+        // A / directly between the digits of a number stays inside the
+        // number token. After a symbol, as in `bd3/2`, it slows the step.
         let rational_slash = c == '/'
             && word.chars().last().is_some_and(|p| p.is_ascii_digit())
+            && word.chars().all(|p| p.is_ascii_digit() || p == '-')
             && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
         // A % directly after } sets a polymeter's steps. Elsewhere it is a
         // word character.
@@ -186,7 +192,7 @@ enum EuclidArg {
 }
 
 /// A euclid argument until `,` or `)`, left unconsumed. A lone number
-/// must be an integer. Anything else parses as a sequence.
+/// must be an integer. Anything else parses as a sequence of integers.
 fn euclid_arg(toks: &[Tok]) -> Option<(EuclidArg, &[Tok])> {
     match toks {
         [Tok::Word(w), Tok::Sym(',' | ')'), ..] if parse_number(w).is_some() => {
@@ -194,26 +200,34 @@ fn euclid_arg(toks: &[Tok]) -> Option<(EuclidArg, &[Tok])> {
         }
         _ => {
             let (p, rest) = seq(toks, &[',', ')'])?;
-            (rest.len() < toks.len()).then_some((EuclidArg::Pat(p), rest))
+            let arg = &toks[..toks.len() - rest.len()];
+            let ints = atoms_all(arg, |w| w == "_" || w.parse::<i64>().is_ok());
+            (ints && !arg.is_empty()).then_some((EuclidArg::Pat(p), rest))
         }
     }
 }
 
+/// Whether each atom of the tokens passes `ok`. A word is an atom unless
+/// it is the operand of a modifier.
+fn atoms_all(toks: &[Tok], ok: impl Fn(&str) -> bool) -> bool {
+    toks.iter().enumerate().all(|(i, t)| match t {
+        Tok::Word(w) => (i > 0 && matches!(toks[i - 1], Tok::Sym('*' | '/' | '@' | '%'))) || ok(w),
+        Tok::Sym(_) => true,
+    })
+}
+
 /// Apply the euclidean mask to `p`. An integer argument goes in as it is.
 /// A pattern argument rebuilds the mask for each of its values, so the
-/// structure comes from whichever mask is current. A value that is not
-/// an integer yields silence.
+/// structure comes from whichever mask is current.
 fn euclid(p: String, args: [(EuclidArg, &str); 3]) -> String {
     let [k, n, r] = args.each_ref().map(|(arg, var)| match arg {
         EuclidArg::Int(i) => i.to_string(),
-        EuclidArg::Pat(_) => format!("(exact {var})"),
+        EuclidArg::Pat(_) => var.to_string(),
     });
     let mut out = format!("(pat/euclid-with {p} {k} {n} {r})");
     for (arg, var) in args.into_iter().rev() {
         if let EuclidArg::Pat(src) = arg {
-            out = format!(
-                "(pat/inner-join (pat/map (lambda ({var}) (if (integer? {var}) {out} pat/silence)) {src}))"
-            );
+            out = format!("(pat/inner-join (pat/map (lambda ({var}) {out}) {src}))");
         }
     }
     out
@@ -239,6 +253,9 @@ fn atom(word: &str) -> Option<String> {
     {
         // Number-shaped but unparseable, for example a zero denominator.
         // Quoting it as a symbol would emit an invalid steel literal.
+        None
+    } else if word.starts_with(':') {
+        // A `:` joins a name to what follows it. It does not start one.
         None
     } else {
         Some(format!("(pat/pure '{word})"))
@@ -267,8 +284,9 @@ fn group(mut toks: &[Tok]) -> Option<(String, &[Tok])> {
 }
 
 /// Comma-separated sequences until `}`, stacked as a polymeter. Each
-/// sequence plays at `base` steps per cycle, where `base` is the `%n`
-/// after the `}`, or the step count of the first sequence.
+/// sequence plays at `base` steps per cycle, where `base` is the number
+/// or the pattern of numbers after `}%`, or the step count of the first
+/// sequence.
 fn poly(mut toks: &[Tok]) -> Option<(String, &[Tok])> {
     // Each sequence with its step count, the sum of its weights.
     let mut seqs = Vec::new();
@@ -283,50 +301,61 @@ fn poly(mut toks: &[Tok]) -> Option<(String, &[Tok])> {
         }
     }
     let zero = Ratio::from_integer(0);
-    let base = match toks.first() {
-        Some(Tok::Sym('%')) => {
-            let (n, rest) = ratio(&toks[1..])?;
-            toks = rest;
-            (n > zero).then_some(n)?
+    let mut base = seqs[0].0;
+    // The source of a pattern of step counts, when `%` has more than one
+    // number after it.
+    let mut rate = None;
+    if toks.first() == Some(&Tok::Sym('%')) {
+        // The step counts take all terms up to the end of the sequence.
+        let (src, rest) = seq(&toks[1..], &[']', '>', '}', ',', ')'])?;
+        let arg = &toks[1..toks.len() - rest.len()];
+        toks = rest;
+        match arg {
+            [Tok::Word(w)] => base = parse_number(w).filter(|n| *n > zero)?,
+            _ if !arg.is_empty() && atoms_all(arg, |w| parse_number(w).is_some()) => {
+                rate = Some(src)
+            }
+            _ => return None,
         }
-        _ => seqs[0].0,
-    };
+    }
     let mut ps: Vec<String> = seqs
         .into_iter()
         .map(|(count, p)| {
-            if count == zero || count == base {
-                p
-            } else {
-                format!("(pat/fast {} {p})", ratio_lit(base / count))
+            let count_lit = ratio_lit(count);
+            match &rate {
+                _ if count == zero || (rate.is_none() && count == base) => p,
+                Some(_) => format!("(pat/fast (/ (pat/rationalize s) {count_lit}) {p})"),
+                None => format!("(pat/fast {} {p})", ratio_lit(base / count)),
             }
         })
         .collect();
-    let out = if ps.len() == 1 {
+    let mut out = if ps.len() == 1 {
         ps.remove(0)
     } else {
         format!("(pat/stack (list {}))", ps.join(" "))
     };
+    if let Some(src) = rate {
+        out = format!("(pat/inner-join (pat/map (lambda (s) {out}) {src}))");
+    }
     Some((out, toks))
 }
 
-/// Terms until `>`, alternated one per cycle.
-fn alt(mut toks: &[Tok]) -> Option<(String, &[Tok])> {
-    let mut ps = Vec::new();
-    loop {
-        match toks.first()? {
-            Tok::Sym('>') => {
-                if ps.is_empty() {
-                    return None;
-                }
-                return Some((format!("(pat/slowcat (list {}))", ps.join(" ")), &toks[1..]));
-            }
-            _ => {
-                let ((_, p), rest) = term(toks)?;
-                ps.push(p);
-                toks = rest;
-            }
-        }
-    }
+/// Terms until `>`, alternated one per cycle. A weighted step holds for
+/// that many cycles.
+fn alt(toks: &[Tok]) -> Option<(String, &[Tok])> {
+    let (pairs, rest) = steps(toks, &['>'])?;
+    let rest = expect(rest, '>')?;
+    let one = Ratio::from_integer(1);
+    let out = if pairs.is_empty() {
+        return None;
+    } else if pairs.iter().all(|(w, _)| *w == one) {
+        let ps: Vec<String> = pairs.into_iter().map(|(_, p)| p).collect();
+        format!("(pat/slowcat (list {}))", ps.join(" "))
+    } else {
+        let total: Ratio<i64> = pairs.iter().map(|(w, _)| *w).sum();
+        format!("(pat/slow {} {})", ratio_lit(total), assemble(pairs))
+    };
+    Some((out, rest))
 }
 
 fn expect(toks: &[Tok], sym: char) -> Option<&[Tok]> {
@@ -445,8 +474,7 @@ mod tests {
         assert_eq!(steel_src("a%b").unwrap(), "(pat/pure 'a%b)");
         assert_eq!(
             steel_src("bd(<3 5>,8)").unwrap(),
-            "(pat/inner-join (pat/map (lambda (k) (if (integer? k) \
-             (pat/euclid-with (pat/pure 'bd) (exact k) 8 0) pat/silence)) \
+            "(pat/inner-join (pat/map (lambda (k) (pat/euclid-with (pat/pure 'bd) k 8 0)) \
              (pat/slowcat (list (pat/pure 3) (pat/pure 5)))))",
         );
     }
@@ -472,6 +500,12 @@ mod tests {
             "a b}",
             "bd(,8)",
             "bd(3,)",
+            // A euclid argument holds integers only.
+            "bd(<3 x>,8)",
+            "bd(<3 2.5>,8)",
+            ":3",
+            // A polymeter's step counts are numbers.
+            "{a b c}%4 x",
         ] {
             assert!(steel_src(src).is_none(), "{src:?} should fail");
         }

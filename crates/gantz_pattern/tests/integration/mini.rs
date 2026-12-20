@@ -108,15 +108,36 @@ fn notation_matches_combinators() {
                                 (pat/slowcat (list (pat/pure 'a) (pat/pure 'b) (pat/pure 'c)))))",
             "0 3",
         ),
-        // Pattern arguments pick the euclid mask of each cycle. A value
-        // that is not an integer is silent.
+        // A pattern of step counts picks the step count of each cycle.
         (
-            "bd(<3 5 x>,8,<0 2 0>)",
+            "{a b}%<2 4>",
+            "(pat/slowcat (list (pat/fastcat (list (pat/pure 'a) (pat/pure 'b)))
+                                (pat/fast 2 (pat/fastcat (list (pat/pure 'a) (pat/pure 'b))))))",
+            "0 2",
+        ),
+        // Pattern arguments pick the euclid mask of each cycle.
+        (
+            "bd(<3 5>,8,<0 2>)",
             "(pat/slowcat (list (pat/euclid-with (pat/pure 'bd) 3 8 0)
-                                (pat/euclid-with (pat/pure 'bd) 5 8 2)
-                                pat/silence))",
+                                (pat/euclid-with (pat/pure 'bd) 5 8 2)))",
+            "0 2",
+        ),
+        // A negative count inverts the mask, in a pattern too.
+        (
+            "bd(<-3>,8)",
+            "(pat/fastcat (list pat/silence (pat/pure 'bd) (pat/pure 'bd) pat/silence
+                                (pat/pure 'bd) (pat/pure 'bd) pat/silence (pat/pure 'bd)))",
+            "0 1",
+        ),
+        // A weight holds an alternation step for that many cycles, as
+        // one event.
+        (
+            "<a@2 b>",
+            "(pat/slow 3 (pat/timecat (list (list 2 (pat/pure 'a)) (list 1 (pat/pure 'b)))))",
             "0 3",
         ),
+        // A `/` after a symbol slows the step.
+        ("bd:3/2", "(pat/slow 2 (pat/pure (string->symbol \"bd:3\")))", "0 2"),
     ];
     for (notation, combinators, span) in rows {
         assert_m_eq(&mut vm, notation, combinators, span);
