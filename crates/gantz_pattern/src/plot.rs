@@ -1305,12 +1305,17 @@ mod tests {
     #[test]
     fn span_edits_snap_and_order() {
         let mut p = Pplot::default();
-        assert!(p.apply("start", &Datum::F64(2.0)));
+        assert!(p.apply("start", &Datum::F64(2.0001)));
         assert_eq!(p.start, Ratio::from_integer(2));
         assert_eq!(p.end, Ratio::from_integer(2) + SPAN_STEP);
         assert!(!p.apply("end", &Datum::F64(0.5)));
         assert!(p.apply("end", &Datum::F64(3.0)));
         assert_eq!(p.end, Ratio::from_integer(3));
+        assert!(p.apply("start", &Datum::F64(-0.5)));
+        assert_eq!(p.start, Ratio::new(-1, 2));
+        assert_eq!(p.end, Ratio::from_integer(3));
+        assert!(p.apply("end", &Datum::I64(-1)));
+        assert_eq!(p.end, p.start + SPAN_STEP);
     }
 
     /// Key colours add, rename, recolour and remove, and colour their

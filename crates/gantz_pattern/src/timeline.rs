@@ -507,6 +507,35 @@ mod tests {
         assert_eq!(node.sync_state(&Datum::Seq(vec![])), node.init_state());
     }
 
+    #[test]
+    fn span_edits_keep_a_grid_step_and_clamp_the_start() {
+        let mut p = Ptimeline::default();
+        assert!(p.apply("start", &Datum::F64(5.0001)));
+        assert_eq!(p.start, Ratio::from_integer(5));
+        let end = p.start + plot::SPAN_STEP;
+        assert_eq!(p.end, end);
+        assert!(p.apply("start", &Datum::F64(-0.5)));
+        assert_eq!(p.start, Ratio::from_integer(0));
+        assert_eq!(p.end, end);
+        assert!(p.apply("end", &Datum::I64(-1)));
+        assert_eq!(p.end, plot::SPAN_STEP);
+    }
+
+    #[test]
+    fn key_colours_survive_a_theme_reset_and_reload() {
+        let mut p = Ptimeline::default();
+        assert!(p.apply("color", &Datum::Str("#2277ff80".into())));
+        assert!(p.apply("key-add", &Datum::Null));
+        assert!(p.apply("key-name-0", &Datum::Str("sn".into())));
+        assert!(p.apply("color", &Datum::Null));
+        let restored: Ptimeline = gantz_format::from_datum(tagged(&p).unwrap()).unwrap();
+        assert_eq!(restored, p);
+        assert_eq!(
+            restored.conf().expr(),
+            r##"(quote (expand #f (("sn" "#2277ff80")) #f #f))"##
+        );
+    }
+
     /// Edits clamp, and an unknown edit changes nothing.
     #[test]
     fn edits_clamp() {
@@ -515,13 +544,8 @@ mod tests {
         assert_eq!(edit("beats", 3.0).unwrap().beats, 3);
         assert_eq!(edit("beats", 0.0).unwrap().beats, 1);
         assert_eq!(edit("res", 1e9).unwrap().res, Ptimeline::MAX_RES);
-        assert_eq!(edit("end", -1.0).unwrap().end, plot::SPAN_STEP);
         assert!(edit("beats", 4.0).is_none());
         assert!(edit("nope", 1.0).is_none());
-        assert_eq!(
-            node.edit("key-add", &Datum::Null).unwrap().key_colors.len(),
-            1
-        );
     }
 
     /// The name of the group reaches the element and the keyword form. An
