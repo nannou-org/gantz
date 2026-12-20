@@ -106,6 +106,8 @@ pub struct Unreadable {
     pub indices: Vec<String>,
     pub graphs: BTreeSet<ca::GraphAddr>,
     pub commits: BTreeSet<ca::CommitAddr>,
+    /// Keep the stored liveness even when no blob in a section loads.
+    pub blobs: BTreeMap<ca::SectionId, (ca::BlobLiveness, BTreeSet<ca::ContentAddr>)>,
     pub sections: BTreeSet<ca::SectionId>,
 }
 
@@ -424,10 +426,16 @@ pub fn save_registry_incremental(
         .retain(|id, _| registry.blobs().contains_key(id));
     manifest_changed |= persisted.blobs.len() != tracked_stores;
     if manifest_changed {
-        let manifest: Vec<(&ca::SectionId, ca::BlobLiveness, Vec<&ca::ContentAddr>)> = registry
-            .blobs()
-            .iter()
-            .map(|(id, store)| (id, store.liveness, store.entries.keys().collect()))
+        let mut entries = persisted.unreadable.blobs.clone();
+        for (id, store) in registry.blobs() {
+            let (_, addrs) = entries
+                .entry(id.clone())
+                .or_insert_with(|| (store.liveness, BTreeSet::new()));
+            addrs.extend(store.entries.keys().copied());
+        }
+        let manifest: Vec<_> = entries
+            .into_iter()
+            .map(|(id, (liveness, addrs))| (id, liveness, addrs))
             .collect();
         save(storage, key::BLOB_MANIFEST, &manifest);
     }
@@ -496,17 +504,19 @@ pub fn load_registry(storage: &impl Load) -> (ca::Registry, Unreadable) {
         }
     }
 
-    // `add_blob` re-derives each address from the bytes, so the load is
-    // self-verifying. Corrupt bytes land under a different address and are
-    // unreachable.
     let manifest: Vec<(ca::SectionId, ca::BlobLiveness, Vec<ca::ContentAddr>)> =
-        load(storage, key::BLOB_MANIFEST).unwrap_or_default();
+        load_index(storage, key::BLOB_MANIFEST, &mut unreadable.indices);
     for (id, liveness, addrs) in manifest {
         for addr in addrs {
-            let Some(bytes) = load_blob(storage, &key::blob(&id, &addr)) else {
-                continue;
-            };
-            registry.add_blob(id.as_str(), liveness, bytes);
+            if let Some(bytes) = load_blob(storage, &key::blob(&id, &addr), addr) {
+                registry.add_blob(id.as_str(), liveness, bytes);
+            } else {
+                let (_, failed) = unreadable
+                    .blobs
+                    .entry(id.clone())
+                    .or_insert_with(|| (liveness, BTreeSet::new()));
+                failed.insert(addr);
+            }
         }
     }
 
@@ -556,17 +566,24 @@ fn save_blob(storage: &mut impl Save, key: &str, bytes: &[u8]) {
 }
 
 /// Load raw blob bytes written by [`save_blob`].
-fn load_blob(storage: &impl Load, key: &str) -> Option<Vec<u8>> {
+fn load_blob(storage: &impl Load, key: &str, addr: ca::ContentAddr) -> Option<Vec<u8>> {
     let encoded = match storage.get_string(key) {
         Ok(Some(s)) => s,
-        Ok(None) => return None,
+        Ok(None) => {
+            error!("Missing blob {key}");
+            return None;
+        }
         Err(e) => {
             error!("Failed to read {key}: {e}");
             return None;
         }
     };
     match base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes()) {
-        Ok(bytes) => Some(bytes),
+        Ok(bytes) if ca::blob_addr(&bytes) == addr => Some(bytes),
+        Ok(_) => {
+            error!("Blob content does not match {key}");
+            None
+        }
         Err(e) => {
             error!("Failed to decode {key}: {e}");
             None
@@ -609,6 +626,7 @@ mod tests {
     struct MockStore {
         map: HashMap<String, String>,
         writes: Vec<String>,
+        fail_read: Option<String>,
     }
 
     impl MockStore {
@@ -627,8 +645,11 @@ mod tests {
     }
 
     impl Load for MockStore {
-        type Err = std::convert::Infallible;
+        type Err = &'static str;
         fn get_string(&self, key: &str) -> Result<Option<String>, Self::Err> {
+            if self.fail_read.as_deref() == Some(key) {
+                return Err("read failed");
+            }
             Ok(self.map.get(key).cloned())
         }
     }
@@ -903,12 +924,44 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_indices_are_reported() {
+    fn unreadable_indices_prevent_writes() {
+        for key in [key::GRAPH_ADDRS, key::BLOB_MANIFEST] {
+            let mut store = MockStore::default();
+            store.map.insert(key.to_string(), "[".to_string());
+            let (_, unreadable) = load_registry(&store);
+            assert_eq!(unreadable.indices, vec![key]);
+            assert!(matches!(
+                writable_meta(&store, &unreadable),
+                Err(Unwritable::Indices(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn unreadable_blobs_survive_manifest_rewrites() {
+        let mut reg = ca::Registry::default();
+        let icon = reg.add_blob("icons", BlobLiveness::SectionReferenced, &b"icon"[..]);
+        let pcm = reg.add_blob("audio", BlobLiveness::Pinned, &b"pcm"[..]);
         let mut store = MockStore::default();
-        let garbage = "[".to_string();
-        store.map.insert(key::GRAPH_ADDRS.to_string(), garbage);
-        let (_, unreadable) = load_registry(&store);
-        assert_eq!(unreadable.indices, vec![key::GRAPH_ADDRS.to_string()]);
+        save_registry_incremental(&mut store, &reg, &mut PersistedRegistry::default());
+        store.fail_read = Some(key::blob("icons", &icon));
+        let pcm_key = key::blob("audio", &pcm);
+        let encoded = store.map.insert(pcm_key.clone(), "!".into()).unwrap();
+
+        let (mut loaded, unreadable) = load_registry(&store);
+        assert!(loaded.blobs().is_empty());
+        assert!(writable_meta(&store, &unreadable).is_ok());
+        assert_eq!(unreadable.blobs["icons"].1, BTreeSet::from([icon]));
+        assert_eq!(unreadable.blobs["audio"].1, BTreeSet::from([pcm]));
+        let mut persisted = PersistedRegistry::from_registry(&loaded, unreadable);
+        loaded.add_blob("audio", BlobLiveness::Pinned, &b"new"[..]);
+        save_registry_incremental(&mut store, &loaded, &mut persisted);
+
+        store.fail_read = None;
+        store.map.insert(pcm_key, encoded);
+        reg.add_blob("audio", BlobLiveness::Pinned, &b"new"[..]);
+        let (recovered, _) = load_registry(&store);
+        assert_eq!(recovered.blobs(), reg.blobs());
     }
 
     #[test]
