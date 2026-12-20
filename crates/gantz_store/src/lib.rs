@@ -141,6 +141,14 @@ struct DirtyIndices {
     sections: bool,
 }
 
+impl Unreadable {
+    /// Count unreadable entries across the registry, excluding indices.
+    pub fn entry_count(&self) -> usize {
+        let blobs: usize = self.blobs.values().map(|(_, addrs)| addrs.len()).sum();
+        self.graphs.len() + self.commits.len() + self.sections.len() + blobs
+    }
+}
+
 impl BatchWriter {
     /// Take the collected writes, leaving the buffer empty.
     pub fn take(&mut self) -> Vec<(String, String)> {
@@ -562,14 +570,19 @@ pub fn load_registry(storage: &impl Load) -> (ca::Registry, Unreadable) {
         load_index(storage, key::BLOB_MANIFEST, &mut unreadable.indices);
     for (id, liveness, addrs) in manifest {
         for addr in addrs {
-            if let Some(bytes) = load_blob(storage, &key::blob(&id, &addr), addr) {
-                registry.add_blob(id.as_str(), liveness, bytes);
-            } else {
-                let (_, failed) = unreadable
-                    .blobs
-                    .entry(id.clone())
-                    .or_insert_with(|| (liveness, BTreeSet::new()));
-                failed.insert(addr);
+            match load_blob(storage, &key::blob(&id, &addr), addr) {
+                Ok(Some(bytes)) => {
+                    registry.add_blob(id.as_str(), liveness, bytes);
+                }
+                Ok(None) => (),
+                Err(e) => {
+                    error!("{e}");
+                    let (_, failed) = unreadable
+                        .blobs
+                        .entry(id.clone())
+                        .or_insert_with(|| (liveness, BTreeSet::new()));
+                    failed.insert(addr);
+                }
             }
         }
     }
@@ -611,29 +624,24 @@ fn load_entry<Id: Ord, T: DeserializeOwned>(
 }
 
 /// Load raw blob bytes from their base64 representation.
-fn load_blob(storage: &impl Load, key: &str, addr: ca::ContentAddr) -> Option<Vec<u8>> {
-    let encoded = match storage.get_string(key) {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            error!("Missing blob {key}");
-            return None;
-        }
-        Err(e) => {
-            error!("Failed to read {key}: {e}");
-            return None;
-        }
+fn load_blob(
+    storage: &impl Load,
+    key: &str,
+    addr: ca::ContentAddr,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(encoded) = storage
+        .get_string(key)
+        .map_err(|e| format!("Failed to read {key}: {e}"))?
+    else {
+        return Ok(None);
     };
-    match base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes()) {
-        Ok(bytes) if ca::blob_addr(&bytes) == addr => Some(bytes),
-        Ok(_) => {
-            error!("Blob content does not match {key}");
-            None
-        }
-        Err(e) => {
-            error!("Failed to decode {key}: {e}");
-            None
-        }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| format!("Failed to decode {key}: {e}"))?;
+    if ca::blob_addr(&bytes) != addr {
+        return Err(format!("Blob content does not match {key}"));
     }
+    Ok(Some(bytes))
 }
 
 /// Save the open heads.
@@ -1036,6 +1044,31 @@ mod tests {
                 Err(Unwritable::Indices(_))
             ));
         }
+    }
+
+    #[test]
+    fn manifest_rewrites_skip_absent_blobs_and_keep_mismatched_ones() {
+        let mut reg = ca::Registry::default();
+        let missing = reg.add_blob("icons", BlobLiveness::Pinned, &b"missing"[..]);
+        let mismatched =
+            [b"a", b"b"].map(|bytes| reg.add_blob("icons", BlobLiveness::Pinned, &bytes[..]));
+        let mut store = MockStore::default();
+        save_registry_incremental(&mut store, &reg, &mut PersistedRegistry::default());
+        let wrong = store.map.remove(&key::blob("icons", &missing)).unwrap();
+        for addr in mismatched {
+            store.map.insert(key::blob("icons", &addr), wrong.clone());
+        }
+
+        let (mut loaded, unreadable) = load_registry(&store);
+        assert!(loaded.blobs().is_empty());
+        assert_eq!(unreadable.entry_count(), 2);
+        let mut persisted = PersistedRegistry::from_registry(&loaded, unreadable);
+        let new = loaded.add_blob("icons", BlobLiveness::Pinned, &b"new"[..]);
+        save_registry_incremental(&mut store, &loaded, &mut persisted);
+        let manifest: Vec<(String, BlobLiveness, BTreeSet<ca::ContentAddr>)> =
+            load(&store, key::BLOB_MANIFEST).unwrap();
+        let [a, b] = mismatched;
+        assert_eq!(manifest[0].2, BTreeSet::from([a, b, new]));
     }
 
     #[test]
