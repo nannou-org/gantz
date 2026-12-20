@@ -13,13 +13,14 @@
 //! keeps its local behaviour and also captures. Only heads that carry a
 //! [`SessionRef`] are captured. Everything else stays local.
 //!
-//! The outbox fuses a state write with the push-eval it triggered in the same
-//! frame, so peers set then evaluate atomically. It rate-limits value sends
-//! per node path. Rate limiting batches and never drops. Every value written
-//! within a window ships oldest first and replays step by step on peers, so
-//! accumulative downstream state stays in step with the emitting peer. The
-//! final drag value always ships on the trailing edge. Evals bypass the
-//! limit. Every click ships.
+//! The outbox batches writes per node path during each rate-limit window.
+//! Peers replay the retained values oldest first and run any fused push-eval
+//! after each write. Standalone evals bypass the rate limit.
+//!
+//! At `MAX_BATCHED_WRITES`, each new write evicts the oldest value. If the
+//! encoded batch exceeds [`proto::MAX_ACTION_DATA`], the outbox retries with
+//! just the newest value and any fused eval. It drops the action if that
+//! still exceeds the limit.
 
 use crate::{CollabIdentity, CollabRuntime, CollabSessions, LeaveSessionEvent, SessionRef};
 use bevy_ecs::prelude::*;
@@ -38,20 +39,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 use web_time::Instant;
 
-// The minimum interval between value sends for one node path is the
-// user-configurable `CollabConfig::action_rate_ms`. The pending slot batches
-// the window's values and flushes when the window elapses, so every step
-// ships whatever the window length.
-
 /// How long a received action waits for its graph anchor before it is
 /// dropped. The anchor is usually a tip still in flight.
 const RETRY_DEADLINE: Duration = Duration::from_secs(1);
 
-/// The most values one pending slot batches. Beyond it the oldest drops, so
-/// the slot degrades to coalescing. This is a backstop for pathological
-/// frame hitches. At the default rate a 60 Hz drag batches about one value
-/// per window. The bound also keeps the encoded action far below
-/// [`proto::MAX_ACTION_DATA`] for the value shapes interactive nodes write.
+/// The maximum number of values retained per node path in one send window.
 const MAX_BATCHED_WRITES: usize = 64;
 
 /// The received-action queue bound. A backstop, not a working limit.
@@ -80,8 +72,7 @@ type PathKey = (SessionId, ca::Name, Vec<node::Id>);
 /// The fused, not-yet-sent state writes of one node's send window.
 #[derive(Default)]
 struct PendingWrite {
-    /// Every value written this window, oldest first. Bounded by
-    /// [`MAX_BATCHED_WRITES`].
+    /// The most recent [`MAX_BATCHED_WRITES`] values, oldest first.
     values: VecDeque<Datum>,
     /// The push-eval fused with these writes, when the node triggered one.
     eval: Option<Source>,
@@ -176,8 +167,8 @@ pub struct ActionLogEntry {
     pub summary: String,
 }
 
-/// The session action history, a bounded ring buffer of sent and received
-/// ephemeral actions, oldest first.
+/// The session action history, oldest first. Local entries record actions
+/// queued for broadcast. They do not confirm delivery.
 ///
 /// Every entry is also emitted as a `log::debug!` line, so the Logs pane
 /// shows actions.
@@ -332,10 +323,7 @@ pub fn on_capture_write(
         let (_, _, mut sources) = outbox.evals.remove(ix);
         rescued = sources.pop();
     }
-    // The slot updates in place. The window's earlier values stay batched,
-    // because rate limiting must never drop a step. An eval fused earlier in
-    // the window is retained. Shipping removes the slot, so a window without
-    // a push-eval can never re-fire an already-shipped eval.
+    // Keep any eval already fused in this window, even if its value is evicted.
     let key = (session, name, ev.write.path.clone());
     let pending = outbox.pending.entry(key).or_default();
     if pending.values.len() == MAX_BATCHED_WRITES {
@@ -409,7 +397,6 @@ pub fn broadcast_actions(
         let Some(graph) = anchor(&name) else {
             continue;
         };
-        let summary = format!("eval {}", sources_summary(&sources));
         let action = Action::Eval { sources };
         send(
             handle,
@@ -420,7 +407,6 @@ pub fn broadcast_actions(
             name,
             graph,
             action,
-            summary,
         );
     }
 
@@ -447,11 +433,11 @@ pub fn broadcast_actions(
         let Some(graph) = anchor(&name) else {
             continue;
         };
-        let values = Vec::from(values);
-        let Some(summary) = set_state_summary(&path, &values, eval.is_some()) else {
-            continue;
+        let action = Action::SetState {
+            path,
+            values: values.into(),
+            eval,
         };
-        let action = Action::SetState { path, values, eval };
         if send(
             handle,
             &mut outbox,
@@ -461,7 +447,6 @@ pub fn broadcast_actions(
             name,
             graph,
             action,
-            summary,
         ) {
             outbox.last_sent.insert(key, now);
         }
@@ -470,20 +455,27 @@ pub fn broadcast_actions(
 
 /// Only an oversized batch needs a second encoding. Keep its newest value
 /// and any fused eval. `send` drops it if that value alone is too large.
-fn encode_action(mut action: Action) -> Vec<u8> {
-    let data = proto::encode(&action);
+fn encode_action(mut action: Action) -> Option<(Vec<u8>, String)> {
+    let mut data = proto::encode(&action);
     if data.len() > proto::MAX_ACTION_DATA
         && let Action::SetState { values, .. } = &mut action
         && values.len() > 1
     {
         log::debug!("session write batch oversized; coalescing to the newest value");
         values.drain(..values.len() - 1);
-        return proto::encode(&action);
+        data = proto::encode(&action);
     }
-    data
+    let summary = match action {
+        Action::SetState { path, values, eval } => {
+            set_state_summary(&path, &values, eval.is_some())?
+        }
+        Action::Eval { sources } => format!("eval {}", sources_summary(&sources)),
+        Action::Custom { .. } => return None,
+    };
+    Some((data, summary))
 }
 
-/// Encode and broadcast one action. Returns whether it shipped.
+/// Returns whether the runtime accepted the broadcast command.
 #[allow(clippy::too_many_arguments)]
 fn send(
     handle: &gantz_collab::Handle,
@@ -494,9 +486,10 @@ fn send(
     name: ca::Name,
     graph: ca::GraphAddr,
     action: Action,
-    summary: String,
 ) -> bool {
-    let data = encode_action(action);
+    let Some((data, summary)) = encode_action(action) else {
+        return false;
+    };
     if data.len() > proto::MAX_ACTION_DATA {
         log::warn!(
             "dropping oversized session action for '{name}' ({} bytes > {})",
@@ -505,18 +498,25 @@ fn send(
         );
         return false;
     }
-    let seq = outbox.seq.entry(session).or_default();
-    *seq += 1;
+    let last_seq = outbox.seq.entry(session).or_default();
+    let seq = *last_seq + 1;
     let timestamp = bevy_gantz::reg::timestamp().as_millis() as u64;
     let msg = GossipMsg::Action {
         origin,
-        seq: *seq,
+        seq,
         timestamp,
         name: name.clone(),
         graph,
         data,
     };
-    let _ = handle.cmds.try_send(Command::Broadcast { session, msg });
+    if handle
+        .cmds
+        .try_send(Command::Broadcast { session, msg })
+        .is_err()
+    {
+        return false;
+    }
+    *last_seq = seq;
     activity.push(ActionLogEntry {
         timestamp,
         session,
@@ -895,23 +895,91 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_oversized_batches_coalesce_and_keep_the_fused_eval() {
-        let action = |values| Action::SetState {
-            path: vec![0],
-            values,
-            eval: single_push_source(&push_entrypoint(&[0])),
-        };
-        let small = action(vec![Datum::I64(1), Datum::I64(2)]);
-        assert_eq!(encode_action(small.clone()), proto::encode(&small));
+    fn command_queue() -> (gantz_collab::Handle, async_channel::Receiver<Command>) {
+        let (cmds, rx) = async_channel::unbounded();
+        let (_, events) = async_channel::unbounded();
+        (gantz_collab::Handle { cmds, events }, rx)
+    }
 
+    fn send_batch(
+        handle: &gantz_collab::Handle,
+        activity: &mut ActionLog,
+        values: Vec<Datum>,
+    ) -> bool {
+        send(
+            handle,
+            &mut ActionOutbox::default(),
+            activity,
+            PeerId([1; 32]),
+            SessionId::generate(),
+            "jam".parse().unwrap(),
+            ca::graph_addr(&replay_graph()),
+            Action::SetState {
+                path: vec![0],
+                values,
+                eval: single_push_source(&push_entrypoint(&[0])),
+            },
+        )
+    }
+
+    #[test]
+    fn activity_matches_the_queued_batch_after_size_fallback() {
+        let (handle, rx) = command_queue();
         let large = Datum::Str("x".repeat(proto::MAX_ACTION_DATA));
-        let batch = action(vec![large.clone(), Datum::I64(2)]);
-        assert_eq!(
-            encode_action(batch),
-            proto::encode(&action(vec![Datum::I64(2)]))
-        );
-        assert!(encode_action(action(vec![large])).len() > proto::MAX_ACTION_DATA);
+        for (first, expected, summary) in [
+            (
+                Datum::I64(1),
+                vec![Datum::I64(1), Datum::I64(2)],
+                "set [0] = 2 (x2) +eval",
+            ),
+            (large, vec![Datum::I64(2)], "set [0] = 2 +eval"),
+        ] {
+            let mut activity = ActionLog::default();
+            assert!(send_batch(
+                &handle,
+                &mut activity,
+                vec![first, Datum::I64(2)]
+            ));
+            let Command::Broadcast {
+                msg: GossipMsg::Action { data, .. },
+                ..
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("expected an action broadcast");
+            };
+            assert_eq!(
+                proto::decode::<Action>(&data).unwrap(),
+                Action::SetState {
+                    path: vec![0],
+                    values: expected,
+                    eval: single_push_source(&push_entrypoint(&[0])),
+                }
+            );
+            assert_eq!(activity.entries().next().unwrap().summary, summary);
+        }
+    }
+
+    #[test]
+    fn oversized_newest_value_drops_the_action() {
+        let (handle, rx) = command_queue();
+        let mut activity = ActionLog::default();
+        let large = Datum::Str("x".repeat(proto::MAX_ACTION_DATA));
+        assert!(!send_batch(
+            &handle,
+            &mut activity,
+            vec![Datum::I64(1), large]
+        ));
+        assert!(rx.is_empty());
+        assert!(activity.entries().next().is_none());
+    }
+
+    #[test]
+    fn closed_command_queue_does_not_log_a_send() {
+        let (handle, rx) = command_queue();
+        drop(rx);
+        let mut activity = ActionLog::default();
+        assert!(!send_batch(&handle, &mut activity, vec![Datum::I64(1)]));
+        assert!(activity.entries().next().is_none());
     }
 
     #[derive(Default, Resource)]
@@ -1099,8 +1167,6 @@ mod tests {
         assert!(outbox.evals.is_empty(), "no standalone eval may leak");
     }
 
-    // The batch bound drops the oldest value, so the final value always
-    // ships.
     #[test]
     fn batch_cap_drops_the_oldest_value() {
         let (mut world, head, session, name) = capture_world();
