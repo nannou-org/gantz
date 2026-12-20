@@ -31,6 +31,10 @@ pub struct SessionState {
     pub last_announced: HashMap<ca::Name, ca::CommitAddr>,
     /// The per-origin gossip sequence number.
     pub seq: u64,
+    /// The join snapshot must land before any digest exchange.
+    pub(crate) joining: bool,
+    pub(crate) last_digest: web_time::Instant,
+    pub(crate) pulls: HashMap<PeerId, HeadsPull>,
     /// In-flight fetches, per scoped name.
     pub pending: HashMap<ca::Name, PendingTip>,
     /// Auto-resolved conflicts since the session started.
@@ -57,6 +61,11 @@ pub struct SessionState {
     /// origin. Entries persist through `pos: None`, so reordered stale
     /// updates still drop by `seq`. Freshness is filtered at display time.
     pub pointers: HashMap<PeerId, PeerPointer>,
+}
+
+pub(crate) enum HeadsPull {
+    Pending,
+    Cooldown(web_time::Instant),
 }
 
 /// One peer's last-known pointer state from `GossipMsg::Pointer`.
@@ -87,6 +96,9 @@ impl SessionState {
             peers: BTreeMap::new(),
             last_announced: HashMap::new(),
             seq: 0,
+            joining: false,
+            last_digest: web_time::Instant::now(),
+            pulls: HashMap::new(),
             pending: HashMap::new(),
             conflicts: 0,
             error: None,

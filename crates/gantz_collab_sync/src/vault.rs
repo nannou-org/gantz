@@ -533,7 +533,8 @@ fn aside(
     local: ca::CommitAddr,
     remote: ca::CommitAddr,
 ) {
-    let aside = free_name(cx.registry, name, local);
+    let base = format!("{name}-{}", local.display_short());
+    let aside = inbound::free_name(cx.registry, &base, local);
     // Synced nested graphs are shared with the vault, so they stay. The
     // fork still copies them, so the aside graph keeps its own.
     let moving: Vec<(ca::Name, ca::Name)> = cx
@@ -854,21 +855,6 @@ fn frontier(want: Want, have: &[ca::CommitAddr]) -> Want {
         rest.insert(0, closure);
     }
     Want { refs: rest }
-}
-
-/// `"{name}-{short}"` for the local head, with a counter if another graph
-/// already holds it.
-fn free_name(registry: &ca::Registry, name: &ca::Name, local: ca::CommitAddr) -> ca::Name {
-    let base = format!("{name}-{}", local.display_short());
-    let taken = |n: &ca::Name| registry.head(n).is_some_and(|h| h != local);
-    let Ok(mut candidate) = base.parse::<ca::Name>();
-    let mut i = 2;
-    while taken(&candidate) {
-        let Ok(next) = format!("{base}-{i}").parse();
-        candidate = next;
-        i += 1;
-    }
-    candidate
 }
 
 /// Insert or remove a map entry. Returns whether the map changed.

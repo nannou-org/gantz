@@ -39,13 +39,14 @@ pub enum Action {
     /// atomic on the remote side. An eval arriving before its value would
     /// fire on stale state.
     ///
-    /// `values` is every value written within one send window, oldest
-    /// first. Receivers apply them in order. When `eval` is present, they
-    /// fire the push-eval after each value. Rate-limited transports batch
-    /// steps rather than dropping them, so accumulative downstream state
-    /// stays in step with the emitting peer. A scope plot sampling per
-    /// evaluation is one example. A window that recorded no push-eval ships
-    /// `eval: None` and fires nothing.
+    /// `values` contains the writes retained from one send window, oldest
+    /// first. Receivers apply them in order and run `eval` after each write
+    /// when present.
+    ///
+    /// At `MAX_BATCHED_WRITES`, the collaboration outbox evicts the oldest
+    /// value for each new write. If the encoded batch is too large, it tries
+    /// just the newest value with the same `eval`. If that still exceeds the
+    /// size limit, it drops the action.
     SetState {
         path: Vec<node::Id>,
         #[serde(with = "gantz_core::datum::wire::seq")]

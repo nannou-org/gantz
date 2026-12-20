@@ -34,7 +34,7 @@ fn wait_for<T>(handle: &Handle, mut pred: impl FnMut(Event) -> Option<T>) -> T {
 }
 
 #[test]
-#[ignore = "binds real sockets and may touch n0 discovery infrastructure"]
+#[ignore = "binds real sockets"]
 fn share_join_and_fetch_between_two_runtimes() {
     let session_id = SessionId::generate();
     let mut graph = DataGraph::default();
@@ -64,7 +64,7 @@ fn share_join_and_fetch_between_two_runtimes() {
     };
 
     // The host runtime serves one session with a single-commit store.
-    let host = gantz_collab::spawn(Identity::generate(), Default::default());
+    let host = gantz_collab::spawn(Identity::generate(), local("share-join"));
     let host_peer = wait_for(&host, |e| match e {
         Event::Ready { peer } => Some(peer),
         _ => None,
@@ -98,6 +98,7 @@ fn share_join_and_fetch_between_two_runtimes() {
         .send_blocking(Command::Update {
             session: session_id,
             heads: vec![],
+            removed: vec![],
             commits: vec![],
             graphs: vec![],
             sections: vec![SectionEntry {
@@ -125,7 +126,7 @@ fn share_join_and_fetch_between_two_runtimes() {
     assert_eq!(PeerId(*ticket.hosts[0].id.as_bytes()), host_peer);
 
     // The guest joins from the ticket and receives the snapshot.
-    let guest = gantz_collab::spawn(Identity::generate(), Default::default());
+    let guest = gantz_collab::spawn(Identity::generate(), local("share-join"));
     wait_for(&guest, |e| match e {
         Event::Ready { .. } => Some(()),
         _ => None,
@@ -160,6 +161,26 @@ fn share_join_and_fetch_between_two_runtimes() {
             view_object.clone(),
         ]
     );
+
+    guest
+        .cmds
+        .send_blocking(Command::FetchHeads {
+            session: session_id,
+            from: host_peer,
+        })
+        .unwrap();
+    let pulled = wait_for(&guest, |e| match e {
+        Event::Heads {
+            session,
+            from,
+            result,
+        } => {
+            assert_eq!((session, from), (session_id, host_peer));
+            Some(result.unwrap())
+        }
+        _ => None,
+    });
+    assert_eq!(pulled, heads);
 
     // A targeted fetch over the request plane returns the same objects. The
     // wanted commit's stored view piggybacks on the commit.
@@ -242,8 +263,7 @@ fn restricted_sessions_deny_unlisted_peers() {
     assert!(message.contains("denied"), "unexpected error: {message}");
 }
 
-/// A relay-free runtime config for `app`, so the vault test needs no
-/// infrastructure.
+/// Run peers locally without discovery or relays.
 fn local(app: &str) -> gantz_collab::RuntimeConfig {
     gantz_collab::RuntimeConfig {
         infra: gantz_collab::Infra::Custom {

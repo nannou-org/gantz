@@ -5,14 +5,18 @@ use crate::{SessionState, Sessions};
 use gantz_ca::{self as ca, SectionEntry};
 use gantz_collab::{Command, GossipMsg, Handle, PeerId, SessionId};
 use std::collections::BTreeSet;
+use std::time::Duration;
+use web_time::Instant;
+
+const DIGEST_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The maximum tip entries per gossip `Tips` message, keeping each message
 /// well under iroh-gossip's size limit.
 const TIPS_PER_MSG: usize = 16;
 
-/// Mirror each session's scoped closure into its served store and broadcast
-/// the changed tips, when the sessions are dirty. Clears the flag. Returns
-/// the announced tips.
+/// Broadcast changed tips on a local edit and periodic digests even in a
+/// quiet session. Mirror the advertised heads before either broadcast.
+/// Clears the dirty flag and returns the announced tips.
 pub fn announce(
     sessions: &mut Sessions,
     registry: &ca::Registry,
@@ -20,18 +24,43 @@ pub fn announce(
     origin: PeerId,
 ) -> Vec<(SessionId, ca::Name, ca::CommitAddr)> {
     let mut announced = Vec::new();
-    if !sessions.dirty {
-        return announced;
-    }
-    sessions.dirty = false;
+    let dirty = std::mem::take(&mut sessions.dirty);
+    let now = Instant::now();
     for (id, state) in sessions.sessions.iter_mut() {
+        let due = now.duration_since(state.last_digest) >= DIGEST_INTERVAL;
+        if state.joining || !(dirty || due) {
+            continue;
+        }
         let scope = gantz_edit::resync::session_scope(registry, &state.branch_name());
-        let mut changed = Vec::new();
-        serve_scope(handle, state, registry, &scope);
-        for name in &scope {
-            let Some(tip) = registry.head(name) else {
-                continue;
+        let heads = scoped_heads(registry, &scope);
+        // Fast-forwards do not mark sessions dirty. Mirror them here
+        // without walking unchanged histories on every tick.
+        if dirty
+            || heads.len() != state.served_heads.len()
+            || heads
+                .iter()
+                .any(|(n, tip)| state.served_heads.get(*n) != Some(tip))
+        {
+            serve_scope(handle, state, registry, &scope);
+        }
+        if due {
+            state.last_digest = now;
+            state.seq += 1;
+            let msg = GossipMsg::Digest {
+                origin,
+                seq: state.seq,
+                n_names: heads.len() as u32,
+                digest: gantz_collab::heads_digest(heads.iter().copied()),
             };
+            let _ = handle
+                .cmds
+                .try_send(Command::Broadcast { session: *id, msg });
+        }
+        if !dirty {
+            continue;
+        }
+        let mut changed = Vec::new();
+        for (name, tip) in heads {
             if state.last_announced.get(name) == Some(&tip) {
                 continue;
             }
@@ -55,6 +84,17 @@ pub fn announce(
         announced.extend(changed.into_iter().map(|(n, tip, _)| (*id, n, tip)));
     }
     announced
+}
+
+/// In name order for [`gantz_collab::heads_digest`].
+pub(crate) fn scoped_heads<'a>(
+    registry: &ca::Registry,
+    scope: &'a BTreeSet<ca::Name>,
+) -> Vec<(&'a ca::Name, ca::CommitAddr)> {
+    scope
+        .iter()
+        .filter_map(|name| Some((name, registry.head(name)?)))
+        .collect()
 }
 
 /// Mirror the scoped closure of `scope` into the session's served store via
@@ -146,6 +186,22 @@ pub fn serve_scope(
             });
         }
     }
+    let removed: Vec<_> = state
+        .served_heads
+        .keys()
+        .filter(|name| !scope.contains(*name) || registry.head(name).is_none())
+        .cloned()
+        .collect();
+    for name in &removed {
+        state.served_heads.remove(name);
+        state.last_announced.remove(name);
+    }
+    if !removed.is_empty() {
+        state.served_sections.retain(|(_, key)| match key {
+            ca::Key::Name(n) => scope.contains(n) && registry.head(n).is_some(),
+            _ => true,
+        });
+    }
     let mut heads = Vec::new();
     for name in scope {
         let Some(tip) = registry.head(name) else {
@@ -156,6 +212,7 @@ pub fn serve_scope(
         }
     }
     if heads.is_empty()
+        && removed.is_empty()
         && commits.is_empty()
         && graphs.is_empty()
         && blobs.is_empty()
@@ -166,6 +223,7 @@ pub fn serve_scope(
     let _ = handle.cmds.try_send(Command::Update {
         session: state.session.id,
         heads,
+        removed,
         commits,
         graphs,
         sections,

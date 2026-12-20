@@ -2,13 +2,24 @@
 //! fetch loop through `gantz_ca::sync::Staged` validation and converges each
 //! name. What the host must do in response comes back as [`Effect`]s.
 
-use crate::{PeerPointer, PendingTip, SessionState, Sessions, vault};
+use crate::{
+    PeerPointer, PendingTip, SessionState, Sessions, outbound::scoped_heads, state::HeadsPull,
+    vault,
+};
 use gantz_ca::{self as ca, SectionEntry};
 use gantz_collab::{
     Command, ConnState, Event, GossipMsg, Handle, Object, ObjectRef, Objects, PeerId, SessionId,
     Want, proto,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::Duration;
+use web_time::Instant;
+
+/// Per session. A peer occupies one slot until its pull finishes and the
+/// cooldown expires. A large head list recovers in batches across digests.
+pub(crate) const MAX_PULLS: usize = 8;
+const PULL_COOLDOWN: Duration = Duration::from_secs(5);
+const MAX_RECOVERY_FETCHES: usize = 16;
 
 /// Branch names the host has open as heads, with their live camera when the
 /// host has one. A headless host passes an empty map.
@@ -159,7 +170,7 @@ pub fn handle_event(
             GossipMsg::Tips { changed, .. } => {
                 if let Some(state) = sessions.get_mut(&session) {
                     for (name, tip, _graph) in changed {
-                        start_fetch(&mut cx, state, session, from, name, tip);
+                        start_fetch(&mut cx, state, from, name, tip);
                     }
                 }
             }
@@ -168,9 +179,13 @@ pub fn handle_event(
                     state.peers.insert(origin, name);
                 }
             }
-            // Gossip re-announcement covers transient losses, so
-            // anti-entropy digests are ignored.
-            GossipMsg::Digest { .. } => {}
+            GossipMsg::Digest {
+                n_names, digest, ..
+            } => {
+                if let Some(state) = sessions.get_mut(&session) {
+                    check_digest(&cx, state, from, n_names, digest);
+                }
+            }
             GossipMsg::Action {
                 origin,
                 seq,
@@ -200,20 +215,42 @@ pub fn handle_event(
                     if name == state.branch_name()
                         && state.pointers.get(&origin).is_none_or(|p| p.seq < seq)
                     {
-                        let at = web_time::Instant::now();
+                        let at = Instant::now();
                         state.pointers.insert(origin, PeerPointer { pos, seq, at });
                     }
                 }
             }
         },
+        Event::Heads {
+            session,
+            from,
+            result,
+        } => {
+            let Some(state) = sessions.get_mut(&session) else {
+                return;
+            };
+            if !matches!(state.pulls.get(&from), Some(HeadsPull::Pending)) {
+                return;
+            }
+            state
+                .pulls
+                .insert(from, HeadsPull::Cooldown(Instant::now()));
+            match result {
+                Ok(heads) => {
+                    state.error = None;
+                    recover_heads(&mut cx, state, from, heads);
+                }
+                Err(error) => error_event(sessions, &mut cx, Some(session), error),
+            }
+        }
         Event::Objects {
             session,
+            from,
             want,
             objects,
-            ..
         } => {
             if let Some(state) = sessions.get_mut(&session) {
-                feed_objects(&mut cx, state, session, want, objects);
+                feed_objects(&mut cx, state, session, from, want, objects);
             }
         }
         Event::PeerUp { session, peer } => {
@@ -239,16 +276,16 @@ pub fn handle_event(
         }
         Event::FetchFailed {
             session,
+            from,
             want,
             error,
-            ..
         } => {
             // Nothing will answer this want, so free its names for the next
             // announcement.
             if let Some(state) = sessions.get_mut(&session) {
                 state
                     .pending
-                    .retain(|_, p| p.last_want.as_ref() != Some(&want.refs));
+                    .retain(|_, p| p.from != from || p.last_want.as_ref() != Some(&want.refs));
             }
             error_event(sessions, &mut cx, Some(session), error);
         }
@@ -284,6 +321,19 @@ fn error_event(
         state.error = Some(message.clone());
     }
     cx.effects.push(Effect::Error { session, message });
+}
+
+/// Keep the local tip under `base` or the first numbered name that would
+/// leave every other tip intact.
+pub(crate) fn free_name(registry: &ca::Registry, base: &str, local: ca::CommitAddr) -> ca::Name {
+    let Ok(mut candidate) = base.parse::<ca::Name>();
+    let mut i = 2usize;
+    while registry.head(&candidate).is_some_and(|h| h != local) {
+        let Ok(next) = format!("{base}-{i}").parse();
+        candidate = next;
+        i += 1;
+    }
+    candidate
 }
 
 /// Apply a join snapshot. Validate it with grandfathered staging, reconcile
@@ -354,13 +404,9 @@ fn apply_join_snapshot(
                 ca::SyncStep::Unrelated => {
                     // The session owns the name. Rename the local graph aside
                     // rather than lose it or deadlock the join.
-                    let aside: ca::Name = format!("{name}-local-{}", local.display_short())
-                        .parse()
-                        .expect("names parse infallibly");
-                    log::warn!(
-                        "join: local '{name}' is unrelated to the session's; \
-                         renamed aside as '{aside}'"
-                    );
+                    let base = format!("{name}-local-{}", local.display_short());
+                    let aside = free_name(cx.registry, &base, local);
+                    log::warn!("join: moved unrelated local graph '{name}' to '{aside}'");
                     cx.registry.set_head(aside, local);
                     cx.registry.set_head(name.clone(), tip);
                     state.last_announced.insert(name.clone(), tip);
@@ -379,6 +425,7 @@ fn apply_join_snapshot(
             },
         }
     }
+    state.joining = false;
     state.conn = ConnState::Live;
     state.error = None;
 
@@ -448,15 +495,67 @@ fn local_camera(cx: &Cx<'_>, state: &SessionState) -> Option<gantz_edit::Camera>
     cx.open.get(&state.branch_name()).copied().flatten()
 }
 
+/// Only dial the authenticated neighbour that delivered the digest. The
+/// origin in the gossip payload is self-reported.
+fn check_digest(
+    cx: &Cx<'_>,
+    state: &mut SessionState,
+    from: PeerId,
+    n_names: u32,
+    digest: [u8; 32],
+) {
+    if state.joining || !state.session.access.allows(from) {
+        return;
+    }
+    state.pulls.retain(|_, pull| match pull {
+        HeadsPull::Pending => true,
+        HeadsPull::Cooldown(at) => at.elapsed() < PULL_COOLDOWN,
+    });
+    if state.pulls.len() >= MAX_PULLS || state.pulls.contains_key(&from) {
+        return;
+    }
+    let scope = gantz_edit::resync::session_scope(cx.registry, &state.branch_name());
+    let heads = scoped_heads(cx.registry, &scope);
+    if heads.len() == n_names as usize && proto::heads_digest(heads) == digest {
+        return;
+    }
+    let cmd = Command::FetchHeads {
+        session: state.session.id,
+        from,
+    };
+    if cx.handle.cmds.try_send(cmd).is_ok() {
+        state.pulls.insert(from, HeadsPull::Pending);
+    }
+}
+
+/// New references become eligible on the next digest after their parent
+/// lands. A remote name alone cannot expand the local session scope.
+fn recover_heads(
+    cx: &mut Cx<'_>,
+    state: &mut SessionState,
+    from: PeerId,
+    heads: Vec<(ca::Name, ca::CommitAddr)>,
+) {
+    let scope = gantz_edit::resync::session_scope(cx.registry, &state.branch_name());
+    for (name, tip) in heads {
+        if state.pending.len() >= MAX_RECOVERY_FETCHES {
+            break;
+        }
+        if scope.contains(&name) && !state.pending.contains_key(&name) {
+            start_fetch(cx, state, from, name, tip);
+        }
+    }
+}
+
 /// Begin or refresh fetching an announced tip's closure.
 fn start_fetch(
     cx: &mut Cx<'_>,
     state: &mut SessionState,
-    session: SessionId,
     from: PeerId,
     name: ca::Name,
     tip: ca::CommitAddr,
 ) {
+    let session = state.session.id;
     // Already known and contained. Drop silently.
     if cx.registry.commits().contains_key(&tip) {
         if let Some(local) = cx.registry.head(&name) {
@@ -500,6 +599,7 @@ fn feed_objects(
     cx: &mut Cx<'_>,
     state: &mut SessionState,
     session: SessionId,
+    from: PeerId,
     want: Want,
     objects: Objects,
 ) {
@@ -513,7 +613,7 @@ fn feed_objects(
     let names: Vec<ca::Name> = state
         .pending
         .iter()
-        .filter(|(_, p)| p.last_want.as_ref() == Some(&want.refs))
+        .filter(|(_, p)| p.from == from && p.last_want.as_ref() == Some(&want.refs))
         .map(|(name, _)| name.clone())
         .collect();
     for name in names {

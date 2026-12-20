@@ -49,11 +49,8 @@ pub enum GossipMsg {
     /// An anti-entropy digest of the announcing peer's scoped heads. See
     /// [`heads_digest`].
     ///
-    /// Reserved. Nothing broadcasts digests yet, and receivers do not pull
-    /// [`SyncRequest::Heads`] on mismatch, though the server already answers
-    /// it. A peer that misses a `Tips` broadcast re-heals on the next
-    /// announcement. This variant is the wire slot for the planned
-    /// digest-triggered pull.
+    /// Direct neighbours periodically compare scoped digests and pull
+    /// [`SyncRequest::Heads`] on mismatch to recover missed tips.
     Digest {
         origin: PeerId,
         seq: u64,
