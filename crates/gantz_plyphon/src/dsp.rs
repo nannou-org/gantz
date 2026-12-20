@@ -395,19 +395,47 @@ pub struct BufferBinding {
     pub bufnum_param: usize,
 }
 
-/// The finished output of a [`DspBuilder`]: the compiled synthdef plus the
-/// bindings the audio driver uses to bridge node state and the running synth.
-pub struct Finished {
-    /// The compiled synth definition.
-    pub def: SynthDef,
-    /// One binding per control param, in param-index order.
-    pub params: Vec<ParamBinding>,
-    /// One binding per `~scopeout` monitor.
-    pub monitors: Vec<ScopeOutBinding>,
-    /// The fade gains gating the def's whole output.
-    pub gains: Vec<GainRef>,
-    /// One binding per buffer source emitted in the def.
-    pub buffers: Vec<BufferBinding>,
+// Callers destructure the public structs and move out individual bindings.
+// Keep those fields flat and use `..source` to move them between stages.
+macro_rules! with_bindings {
+    ($(#[$attr:meta])* $vis:vis struct $name:ident { $($fields:tt)* }) => {
+        $(#[$attr])*
+        $vis struct $name {
+            $($fields)*
+            /// One binding per control param, in param-index order.
+            pub params: Vec<$crate::dsp::ParamBinding>,
+            /// One binding per `~scopeout` monitor.
+            pub monitors: Vec<$crate::dsp::ScopeOutBinding>,
+            /// The fade gains gating the whole output.
+            pub gains: Vec<$crate::dsp::GainRef>,
+            /// One binding per buffer source emitted in the def.
+            pub buffers: Vec<$crate::dsp::BufferBinding>,
+        }
+    };
+    ($name:ident { $($field:ident $(: $value:expr)?,)* ..$source:ident }) => {
+        $name {
+            $($field $(: $value)?,)*
+            params: $source.params,
+            monitors: $source.monitors,
+            gains: $source.gains,
+            buffers: $source.buffers,
+        }
+    };
+}
+pub(crate) use with_bindings;
+
+with_bindings! {
+    #[derive(Default)]
+    pub(crate) struct Bindings {}
+}
+
+with_bindings! {
+    /// The finished output of a [`DspBuilder`]: the compiled synthdef plus the
+    /// bindings the audio driver uses to bridge node state and the running synth.
+    pub struct Finished {
+        /// The compiled synth definition.
+        pub def: SynthDef,
+    }
 }
 
 /// Accumulates the [`UnitSpec`]s and [`Param`]s of a synthdef as nodes emit them.
@@ -418,10 +446,7 @@ pub struct Finished {
 pub struct DspBuilder {
     units: Vec<UnitSpec>,
     params: Vec<Param>,
-    bindings: Vec<ParamBinding>,
-    monitors: Vec<ScopeOutBinding>,
-    gains: Vec<GainRef>,
-    buffers: Vec<BufferBinding>,
+    bindings: Bindings,
     out_channels: usize,
 }
 
@@ -431,10 +456,7 @@ impl DspBuilder {
         DspBuilder {
             units: Vec::new(),
             params: Vec::new(),
-            bindings: Vec::new(),
-            monitors: Vec::new(),
-            gains: Vec::new(),
-            buffers: Vec::new(),
+            bindings: Bindings::default(),
             out_channels: out_channels.max(1),
         }
     }
@@ -455,7 +477,7 @@ impl DspBuilder {
     pub fn push_param(&mut self, path: &[usize], param: Param) -> u32 {
         let index = self.params.len();
         self.params.push(param);
-        self.bindings.push(ParamBinding {
+        self.bindings.params.push(ParamBinding {
             node_path: path.to_vec(),
             key: None,
             index,
@@ -470,7 +492,7 @@ impl DspBuilder {
     pub fn push_param_keyed(&mut self, path: &[usize], key: &str, param: Param) -> u32 {
         let index = self.params.len();
         self.params.push(param);
-        self.bindings.push(ParamBinding {
+        self.bindings.params.push(ParamBinding {
             node_path: path.to_vec(),
             key: Some(key.to_string()),
             index,
@@ -503,7 +525,7 @@ impl DspBuilder {
             0.0,
             FADE_LAG,
         ));
-        self.gains.push(GainRef {
+        self.bindings.gains.push(GainRef {
             index,
             lag: FADE_LAG,
             sink,
@@ -549,7 +571,7 @@ impl DspBuilder {
         scope_unit: usize,
         bufnum_param: usize,
     ) {
-        self.monitors.push(ScopeOutBinding {
+        self.bindings.monitors.push(ScopeOutBinding {
             node_path: path.to_vec(),
             size,
             channels,
@@ -562,7 +584,7 @@ impl DspBuilder {
     /// bufnum wire. This adds a `bufnum` param and a [`BufferBinding`].
     pub fn push_buffer(&mut self, path: &[usize], source: BufferSource, channels: usize) -> Signal {
         let bufnum_param = self.push_control_param(path, "bufnum");
-        self.buffers.push(BufferBinding {
+        self.bindings.buffers.push(BufferBinding {
             node_path: path.to_vec(),
             source,
             channels: channels.max(1),
@@ -588,6 +610,7 @@ impl DspBuilder {
             return None;
         };
         let binding = self
+            .bindings
             .buffers
             .iter()
             .find(|b| b.bufnum_param == param as usize)?;
@@ -668,13 +691,8 @@ impl DspBuilder {
             params: self.params,
             units: self.units,
         };
-        Finished {
-            def,
-            params: self.bindings,
-            monitors: self.monitors,
-            gains: self.gains,
-            buffers: self.buffers,
-        }
+        let bindings = self.bindings;
+        with_bindings!(Finished { def, ..bindings })
     }
 }
 
