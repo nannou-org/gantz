@@ -716,14 +716,14 @@ pub fn inspect_edge(
         log::error!("InspectEdge: edge not found");
         return;
     };
-    let edge_weight = *graph.edge_weight(edge).unwrap();
-
-    graph.remove_edge(edge);
-
     let Some(inspect_node) = new_inspect() else {
         log::error!("InspectEdge: could not create inspect node");
         return;
     };
+
+    let edge_weight = graph
+        .remove_edge(edge)
+        .expect("edge endpoints checked above");
     let inspect_id = graph.add_node(inspect_node);
 
     // Register the new node with the VM. This is its one transient typed
@@ -1028,6 +1028,62 @@ mod tests {
 
     fn expr(src: &str) -> NodeData {
         gantz_core::data::erase_node_typed(&gantz_core::node::Expr::new(src).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn inspect_edge_preserves_the_connection_on_failure_and_ports_on_retry() {
+        let codec = crate::test_node::codec();
+        let mut vm = Engine::new_base();
+        vm.register_value(gantz_core::ROOT_STATE, steel::SteelVal::empty_hashmap());
+        let mut graph = DataGraph::default();
+        let src = graph.add_node(nd(1));
+        let dst = graph.add_node(nd(2));
+        let ports = gantz_core::Edge::from((3, 5));
+        let edge = graph.add_edge(src, dst, ports);
+        let mut view = gantz_edit::SceneView::default();
+        view.layout
+            .insert(NodeId::from_index(src.index()), egui::pos2(1.0, 2.0));
+        view.layout
+            .insert(NodeId::from_index(dst.index()), egui::pos2(9.0, 2.0));
+        let layout = view.layout.clone();
+        let pos = egui::pos2(5.0, 2.0);
+        let cmd = InspectEdge { edge, pos };
+
+        inspect_edge(
+            &codec,
+            &|_| None,
+            || None,
+            &mut graph,
+            &mut view,
+            &mut vm,
+            cmd.clone(),
+        );
+        assert_eq!(graph.node_count(), 2);
+        assert_eq!(graph.edge_count(), 1);
+        assert_eq!(graph.edge_endpoints(edge), Some((src, dst)));
+        assert_eq!(graph[edge], ports);
+        assert_eq!(view.layout, layout);
+
+        inspect_edge(
+            &codec,
+            &|_| None,
+            || Some(expr("$x")),
+            &mut graph,
+            &mut view,
+            &mut vm,
+            cmd,
+        );
+        let inspect = NodeIx::new(2);
+        assert_eq!(view.layout[&NodeId::from_index(inspect.index())], pos);
+        assert_eq!(graph.edge_count(), 2);
+        assert_eq!(
+            graph[graph.find_edge(src, inspect).unwrap()],
+            gantz_core::Edge::from((3, 0))
+        );
+        assert_eq!(
+            graph[graph.find_edge(inspect, dst).unwrap()],
+            gantz_core::Edge::from((0, 5))
+        );
     }
 
     /// Replace the node at `node` with an `expr` whose source is `node_type`.
