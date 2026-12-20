@@ -42,93 +42,52 @@ fn node_ids_start_high_and_do_not_repeat() {
     assert_eq!(last.alloc(), FIRST_NODE_ID);
 }
 
-/// Consecutive-run allocation, key stability, and width-change realloc.
 #[test]
-fn bus_alloc_allocates_stable_consecutive_runs() {
-    let e = entities(1);
-    let base = Instant::now();
-    let mut alloc = BusAlloc::new(4, 12);
-    let a = alloc
-        .get_or_alloc((e[0], BusKey::Bus(vec![1])), 2, base)
-        .expect("2 channels");
-    assert_eq!(a, Run { start: 4, len: 2 });
-    let b = alloc
-        .get_or_alloc((e[0], BusKey::Bus(vec![2])), 3, base)
-        .expect("3 channels");
-    assert_eq!(b, Run { start: 6, len: 3 });
-    // Same key and width gives the same run, so an unchanged region's baked
-    // channel stays valid.
+fn bus_alloc_shares_runs_by_head_key_and_width() {
+    let e = entities(2);
+    let mut alloc = BusAlloc::new(4, 8);
+    let a = BusKey::Bus(vec![1]);
+    let b = BusKey::Bus(vec![2]);
+    let reader = alloc.acquire(e[0], a.clone(), 2).unwrap();
+    let other_bus = alloc.acquire(e[0], b, 1).unwrap();
+    let other_head = alloc.acquire(e[1], a.clone(), 2).unwrap();
+    let wider = alloc.acquire(e[0], a.clone(), 3).unwrap();
     assert_eq!(
-        alloc.get_or_alloc((e[0], BusKey::Bus(vec![1])), 2, base),
-        Some(a)
+        (reader.start, other_bus.start, other_head.start, wider.start),
+        (4, 6, 7, 9)
     );
-    // A width change re-allocates. The old run is quarantined, not reused.
-    let a2 = alloc
-        .get_or_alloc((e[0], BusKey::Bus(vec![1])), 4, base)
-        .expect("4 channels");
-    assert_eq!(a2, Run { start: 9, len: 4 });
-    assert!(alloc.graveyard.iter().any(|(run, _)| *run == a));
+    let writer = alloc.acquire(e[0], a, 2).unwrap();
+    assert_eq!(reader.start, writer.start);
 }
 
-/// Quarantined runs return to the free list only after their deadline, and
-/// coalesce so wide runs stay allocatable.
 #[test]
 fn bus_alloc_quarantines_then_coalesces() {
-    let e = entities(1);
-    let base = Instant::now();
+    let head = entities(1)[0];
+    let now = Instant::now();
     let mut alloc = BusAlloc::new(0, 4);
-    let a = alloc
-        .get_or_alloc((e[0], BusKey::Bus(vec![1])), 2, base)
-        .expect("a");
-    let b = alloc
-        .get_or_alloc((e[0], BusKey::Bus(vec![2])), 2, base)
-        .expect("b");
-    assert_eq!((a.start, b.start), (0, 2));
-    // Exhausted while both are live.
-    assert_eq!(
-        alloc.get_or_alloc((e[0], BusKey::Bus(vec![3])), 1, base),
-        None
-    );
-    // Released runs stay quarantined until the deadline passes...
-    alloc.release_head(e[0], base);
-    alloc.sweep(base);
-    assert_eq!(
-        alloc.get_or_alloc((e[0], BusKey::Bus(vec![3])), 1, base),
-        None
-    );
-    // ...then coalesce back into one allocatable 4-wide run.
-    alloc.sweep(base + FADE_GRACE * 2);
-    assert_eq!(
-        alloc.get_or_alloc((e[0], BusKey::Bus(vec![3])), 4, base),
-        Some(Run { start: 0, len: 4 }),
-    );
+    let a = alloc.acquire(head, BusKey::Bus(vec![1]), 2).unwrap();
+    let b = alloc.acquire(head, BusKey::Bus(vec![2]), 2).unwrap();
+    let other = BusKey::Bus(vec![3]);
+    assert!(alloc.acquire(head, other.clone(), 1).is_none());
+    alloc.release(vec![a, b], Some(now));
+    alloc.sweep(now);
+    assert!(alloc.acquire(head, other.clone(), 1).is_none());
+    alloc.sweep(now + BUS_GRACE);
+    assert_eq!(alloc.acquire(head, other, 4).unwrap().start, 0);
 }
 
 #[test]
-fn retain_head_quarantines_only_unused_runs_of_that_head() {
-    let heads = entities(2);
+fn rejected_spawn_preserves_the_grace_of_a_retired_sibling() {
+    let head = entities(1)[0];
     let now = Instant::now();
-    let mut alloc = BusAlloc::new(0, 3);
-    let kept = BusKey::Bus(vec![1]);
-    let removed = BusKey::Bus(vec![2]);
-    for key in [
-        (heads[0], kept.clone()),
-        (heads[0], removed.clone()),
-        (heads[1], removed.clone()),
-    ] {
-        alloc.get_or_alloc(key, 1, now).unwrap();
-    }
-
-    alloc.retain_head(heads[0], now, |key| key == &kept);
-    assert!(alloc.allocated.contains_key(&(heads[0], kept)));
-    assert!(alloc.allocated.contains_key(&(heads[1], removed.clone())));
-    assert_eq!(
-        alloc.get_or_alloc((heads[0], removed.clone()), 1, now),
-        None
-    );
-    alloc.sweep(now + FADE_GRACE * 2);
-    assert_eq!(
-        alloc.get_or_alloc((heads[0], removed), 1, now),
-        Some(Run { start: 1, len: 1 })
-    );
+    let mut alloc = BusAlloc::new(0, 1);
+    let key = BusKey::Bus(vec![1]);
+    let live = alloc.acquire(head, key.clone(), 1).unwrap();
+    let pending = alloc.acquire(head, key, 1).unwrap();
+    alloc.release(vec![live], Some(now));
+    alloc.release(vec![pending], None);
+    let other = BusKey::Bus(vec![2]);
+    assert!(alloc.acquire(head, other.clone(), 1).is_none());
+    alloc.sweep(now + BUS_GRACE);
+    assert_eq!(alloc.acquire(head, other, 1).unwrap().start, 0);
 }

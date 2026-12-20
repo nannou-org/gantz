@@ -67,6 +67,15 @@ pub enum BackendError {
     Spawn(String),
 }
 
+/// The outcome of scheduling one batch of control updates.
+#[derive(Debug)]
+pub struct BatchReport {
+    /// Pairs skipped for lack of budget or rejected by the backend.
+    pub dropped: usize,
+    /// Whether the backend accepted the last pair. False for an empty batch.
+    pub final_accepted: bool,
+}
+
 /// A [`Backend`] that drives an in-process [`plyphon::Controller`] directly.
 pub struct Embedded<'a> {
     /// The plyphon control handle.
@@ -168,10 +177,9 @@ impl Backend for Embedded<'_> {
 /// Schedule a batch of `(time_osc, value)` control updates for one param,
 /// spending at most `budget` sends.
 ///
-/// When the batch exceeds the remaining budget, the middle is dropped and
-/// the final pair is scheduled in its place, so the param still lands on
-/// its end state at the right time. Sends the backend rejects also count
-/// as dropped. Returns the number of dropped pairs.
+/// Reserve the last available send for the final pair at its original time.
+/// Return the number of skipped or rejected pairs. Use [`schedule_batch_report`]
+/// to check whether the backend accepted the final pair.
 pub fn schedule_batch<B: Backend>(
     backend: &mut B,
     node: i32,
@@ -179,33 +187,43 @@ pub fn schedule_batch<B: Backend>(
     batch: &[(u64, f32)],
     budget: &mut usize,
 ) -> usize {
-    if *budget == 0 {
-        return batch.len();
-    }
-    let keep = batch.len().min(*budget);
-    let (head, tail) = if keep < batch.len() {
-        (&batch[..keep - 1], &batch[batch.len() - 1..])
-    } else {
-        (batch, &batch[0..0])
+    schedule_batch_report(backend, node, param, batch, budget).dropped
+}
+
+/// Like [`schedule_batch`], with the outcome of the final send.
+pub fn schedule_batch_report<B: Backend>(
+    backend: &mut B,
+    node: i32,
+    param: usize,
+    batch: &[(u64, f32)],
+    budget: &mut usize,
+) -> BatchReport {
+    let mut report = BatchReport {
+        dropped: batch.len(),
+        final_accepted: false,
     };
-    let mut dropped = batch.len() - head.len() - tail.len();
-    for &(when, v) in head.iter().chain(tail) {
-        *budget -= 1;
-        if backend.set_control_at(node, param, v, when).is_err() {
-            dropped += 1;
+    if *budget > 0
+        && let Some((last, rest)) = batch.split_last()
+    {
+        for &(when, value) in rest.iter().take(*budget - 1).chain([last]) {
+            *budget -= 1;
+            report.final_accepted = backend.set_control_at(node, param, value, when).is_ok();
+            if report.final_accepted {
+                report.dropped -= 1;
+            }
         }
     }
-    dropped
+    report
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A recording backend that fails scheduled sends after `ok` successes.
+    #[derive(Default)]
     struct Fake {
         calls: Vec<(usize, f32, u64)>,
-        ok: usize,
+        reject: std::ops::Range<usize>,
     }
 
     impl Backend for Fake {
@@ -243,11 +261,12 @@ mod tests {
             value: f32,
             time_osc: u64,
         ) -> Result<(), BackendError> {
-            if self.calls.len() < self.ok {
-                self.calls.push((param, value, time_osc));
-                Ok(())
-            } else {
+            let attempt = self.calls.len();
+            self.calls.push((param, value, time_osc));
+            if self.reject.contains(&attempt) {
                 Err(BackendError::QueueFull)
+            } else {
+                Ok(())
             }
         }
     }
@@ -259,10 +278,7 @@ mod tests {
     /// A batch within budget schedules every pair in order.
     #[test]
     fn schedules_all_within_budget() {
-        let mut fake = Fake {
-            calls: vec![],
-            ok: usize::MAX,
-        };
+        let mut fake = Fake::default();
         let mut budget = 10;
         let dropped = schedule_batch(&mut fake, 1, 0, &batch(4), &mut budget);
         assert_eq!(dropped, 0);
@@ -275,13 +291,11 @@ mod tests {
     /// scheduling the final pair at its own time.
     #[test]
     fn over_budget_drops_middle_keeps_final() {
-        let mut fake = Fake {
-            calls: vec![],
-            ok: usize::MAX,
-        };
+        let mut fake = Fake::default();
         let mut budget = 3;
-        let dropped = schedule_batch(&mut fake, 1, 0, &batch(10), &mut budget);
-        assert_eq!(dropped, 7);
+        let report = schedule_batch_report(&mut fake, 1, 0, &batch(10), &mut budget);
+        assert_eq!(report.dropped, 7);
+        assert!(report.final_accepted);
         assert_eq!(budget, 0);
         assert_eq!(fake.calls.len(), 3);
         assert_eq!(fake.calls[0], (0, 0.0, 0));
@@ -292,13 +306,11 @@ mod tests {
     /// An exhausted budget drops the whole batch without sending.
     #[test]
     fn exhausted_budget_drops_all() {
-        let mut fake = Fake {
-            calls: vec![],
-            ok: usize::MAX,
-        };
+        let mut fake = Fake::default();
         let mut budget = 0;
-        let dropped = schedule_batch(&mut fake, 1, 0, &batch(5), &mut budget);
-        assert_eq!(dropped, 5);
+        let report = schedule_batch_report(&mut fake, 1, 0, &batch(5), &mut budget);
+        assert_eq!(report.dropped, 5);
+        assert!(!report.final_accepted);
         assert!(fake.calls.is_empty());
     }
 
@@ -340,13 +352,27 @@ mod tests {
     #[test]
     fn rejected_sends_count_as_dropped() {
         let mut fake = Fake {
-            calls: vec![],
-            ok: 2,
+            reject: 2..5,
+            ..Fake::default()
         };
         let mut budget = 10;
-        let dropped = schedule_batch(&mut fake, 1, 0, &batch(5), &mut budget);
-        assert_eq!(dropped, 3);
+        let report = schedule_batch_report(&mut fake, 1, 0, &batch(5), &mut budget);
+        assert_eq!(report.dropped, 3);
+        assert!(!report.final_accepted);
         assert_eq!(budget, 5);
-        assert_eq!(fake.calls.len(), 2);
+        assert_eq!(fake.calls.len(), 5);
+    }
+
+    #[test]
+    fn rejected_middle_send_does_not_mask_accepted_final() {
+        let mut fake = Fake {
+            reject: 1..2,
+            ..Fake::default()
+        };
+        let mut budget = 3;
+        let report = schedule_batch_report(&mut fake, 1, 0, &batch(3), &mut budget);
+        assert_eq!(report.dropped, 1);
+        assert!(report.final_accepted);
+        assert_eq!(budget, 0);
     }
 }

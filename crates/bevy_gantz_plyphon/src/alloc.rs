@@ -2,7 +2,7 @@
 
 use bevy_ecs::entity::Entity;
 use gantz_plyphon::BusKey;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -32,23 +32,35 @@ const BUFFER_GRACE: Duration = Duration::from_millis(200);
 
 /// A run of consecutive private audio-bus channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Run {
-    pub(super) start: usize,
+struct Run {
+    start: usize,
     len: usize,
 }
 
-/// Allocates runs of consecutive private audio-bus channels for `~bus`
-/// boundaries, keyed by head and bus node path so a bus keeps its channels
-/// across re-derives. An unchanged region's def bakes its patched channel.
-/// Released runs are quarantined until a deadline passes. A crossfade-retired
-/// synth may still write them, and handing a run to another bus meanwhile
-/// would sum unrelated audio into it.
+/// Old and new widths can coexist during a fade or a failed replacement.
+type BusId = (Entity, BusKey, usize);
+
+/// One read or write binding. The synth holds it until the engine accepts the free.
+#[must_use = "release the lease when the synth retires or fails to spawn"]
+pub(super) struct BusLease {
+    id: BusId,
+    pub(super) start: usize,
+}
+
+struct HeldRun {
+    run: Run,
+    bindings: usize,
+    /// A sibling may have retired before the engine rejected the last spawn.
+    reuse_after: Option<Instant>,
+}
+
+/// Allocates consecutive private audio channels shared by all bindings of a bus.
 #[derive(Default)]
 pub(super) struct BusAlloc {
     /// Free runs, sorted by start and coalesced.
     free: Vec<Run>,
     /// Live allocations.
-    allocated: HashMap<(Entity, BusKey), Run>,
+    allocated: HashMap<BusId, HeldRun>,
     /// Quarantined runs, returned to `free` once their deadline passes.
     graveyard: Vec<(Run, Instant)>,
 }
@@ -65,19 +77,20 @@ impl BusAlloc {
         }
     }
 
-    /// The run for `key`, `channels` wide. Allocates, or re-allocates on a width
-    /// change and quarantines the old run. `None` means the range is exhausted.
-    pub(super) fn get_or_alloc(
+    /// Share an existing run or reserve a fresh one. `None` means the range is exhausted.
+    pub(super) fn acquire(
         &mut self,
-        key: (Entity, BusKey),
+        head: Entity,
+        key: BusKey,
         channels: usize,
-        now: Instant,
-    ) -> Option<Run> {
-        if let Some(&run) = self.allocated.get(&key) {
-            if run.len == channels {
-                return Some(run);
-            }
-            self.release(&key, now);
+    ) -> Option<BusLease> {
+        let id = (head, key, channels);
+        if let Some(held) = self.allocated.get_mut(&id) {
+            held.bindings += 1;
+            return Some(BusLease {
+                id,
+                start: held.run.start,
+            });
         }
         let ix = self.free.iter().position(|r| r.len >= channels)?;
         let run = Run {
@@ -90,36 +103,39 @@ impl BusAlloc {
             self.free[ix].start += channels;
             self.free[ix].len -= channels;
         }
-        self.allocated.insert(key, run);
-        Some(run)
+        self.allocated.insert(
+            id.clone(),
+            HeldRun {
+                run,
+                bindings: 1,
+                reuse_after: None,
+            },
+        );
+        Some(BusLease {
+            id,
+            start: run.start,
+        })
     }
 
-    /// Quarantine `key`'s run, if any.
-    fn release(&mut self, key: &(Entity, BusKey), now: Instant) {
-        if let Some(run) = self.allocated.remove(key) {
-            self.graveyard.push((run, now + BUS_GRACE));
-        }
-    }
-
-    /// Quarantine every run allocated to `entity`.
-    pub(super) fn release_head(&mut self, entity: Entity, now: Instant) {
-        self.retain_head(entity, now, |_| false);
-    }
-
-    /// Quarantine runs that a head no longer uses.
-    pub(super) fn retain_head(
-        &mut self,
-        entity: Entity,
-        now: Instant,
-        keep: impl Fn(&BusKey) -> bool,
-    ) {
-        self.allocated.retain(|(head, key), run| {
-            if *head == entity && !keep(key) {
-                self.graveyard.push((*run, now + BUS_GRACE));
-                return false;
+    /// A failed spawn (`None`) needs no grace. A queued node free may still be in flight.
+    pub(super) fn release(&mut self, leases: Vec<BusLease>, retired_at: Option<Instant>) {
+        for lease in leases {
+            let Entry::Occupied(mut entry) = self.allocated.entry(lease.id) else {
+                continue;
+            };
+            let held = entry.get_mut();
+            if let Some(now) = retired_at {
+                held.reuse_after = Some(now + BUS_GRACE);
             }
-            true
-        });
+            held.bindings -= 1;
+            if held.bindings == 0 {
+                let held = entry.remove();
+                match held.reuse_after {
+                    Some(deadline) => self.graveyard.push((held.run, deadline)),
+                    None => self.insert_free(held.run),
+                }
+            }
+        }
     }
 
     /// Return quarantined runs whose deadline has passed to the free list.

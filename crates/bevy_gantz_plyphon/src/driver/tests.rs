@@ -1,8 +1,11 @@
 use super::*;
 use crate::tests::entities;
+use std::collections::HashSet;
 
 mod buffers;
+mod buses;
 mod instances;
+mod params;
 mod spawn;
 mod sync;
 
@@ -82,6 +85,7 @@ enum TestN {
     Unpack(gantz_plyphon::Unpack),
     Sample(gantz_plyphon::Sample),
     Buffer(gantz_plyphon::Buffer),
+    Bus(gantz_plyphon::Bus),
     Inlet,
     Outlet,
     Ref(gantz_ca::ContentAddr, usize, usize, bool),
@@ -111,6 +115,7 @@ fn graph_addr(g: &gantz_core::node::graph::Graph<TestN>) -> gantz_ca::GraphAddr 
             TestN::Unpack(u) => gantz_nodedef::node_data(u).unwrap(),
             TestN::Sample(s) => gantz_nodedef::node_data(s).unwrap(),
             TestN::Buffer(b) => gantz_nodedef::node_data(b).unwrap(),
+            TestN::Bus(b) => gantz_nodedef::node_data(b).unwrap(),
             TestN::Inlet => erase_node_typed(&gantz_core::node::graph::Inlet::default()).unwrap(),
             TestN::Outlet => erase_node_typed(&gantz_core::node::graph::Outlet::default()).unwrap(),
             TestN::Ref(ca, n_in, n_out, inline) => {
@@ -142,6 +147,7 @@ impl gantz_plyphon::ToNodeDsp for TestN {
             TestN::Unpack(u) => Some(u),
             TestN::Sample(s) => Some(s),
             TestN::Buffer(b) => Some(b),
+            TestN::Bus(b) => Some(b),
             TestN::Inlet | TestN::Outlet | TestN::Ref(..) => None,
         }
     }
