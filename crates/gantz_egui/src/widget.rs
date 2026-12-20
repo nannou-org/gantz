@@ -40,6 +40,7 @@ pub mod checkbox_enabled;
 pub mod collab_config;
 pub(crate) mod copy_menu;
 pub mod edge_style;
+mod entry_table;
 pub mod ext_pane;
 pub mod gantz;
 pub mod global_config;
@@ -67,27 +68,6 @@ pub mod toast;
 #[cfg(feature = "tracing")]
 pub mod trace_view;
 
-/// Level label colours for the log and trace views.
-pub(crate) struct LevelColors {
-    pub error: egui::Color32,
-    pub warn: egui::Color32,
-    pub info: egui::Color32,
-    pub debug: egui::Color32,
-    pub trace: egui::Color32,
-}
-
-impl LevelColors {
-    pub(crate) fn from_visuals(visuals: &egui::Visuals) -> Self {
-        Self {
-            error: visuals.error_fg_color,
-            warn: visuals.warn_fg_color,
-            info: visuals.text_color(),
-            debug: visuals.weak_text_color(),
-            trace: visuals.weak_text_color(),
-        }
-    }
-}
-
 /// Convert a UTC datetime to the local timezone. Falls back to UTC when the
 /// local offset is unavailable.
 pub(crate) fn to_local_datetime(datetime: OffsetDateTime) -> OffsetDateTime {
@@ -101,9 +81,6 @@ pub(crate) const OPTIONS_GLYPH: &str = "⛭";
 
 /// The glyph that marks a locked node. See [`locked_text`].
 pub(crate) const LOCK_GLYPH: &str = "🔒";
-
-/// The least width of a log table's message column.
-pub(crate) const MESSAGE_MIN_WIDTH: f32 = 100.0;
 
 /// The button that discards a locked node's unrecognised settings. Returns
 /// whether it was clicked. See [`crate::DropUnknownData`].
@@ -148,49 +125,6 @@ pub(crate) fn format_local_datetime(system_time: std::time::SystemTime) -> Strin
 /// Format a SystemTime as a local `HH:MM:SS` time-of-day string without a date.
 pub(crate) fn format_local_time(system_time: std::time::SystemTime) -> String {
     format_local(system_time, "[hour]:[minute]:[second]")
-}
-
-/// The width that a log table in `ui` lays its columns out across. See
-/// [`message_width`].
-pub(crate) fn table_width(ui: &egui::Ui) -> f32 {
-    ui.available_rect_before_wrap().width() - ui.spacing().scroll.allocated_width()
-}
-
-/// The width of a log table's trailing message column: what the table's
-/// `table_width` leaves after its other columns and the `spacing` between
-/// them. It does not come from the column's own width, which an egui table
-/// never shrinks below the widest message of the last pass. A message laid
-/// out at that width would hold the column wide as its pane narrows.
-pub(crate) fn message_width(table_width: f32, widths: &[f32], spacing: f32) -> f32 {
-    let others = widths.split_last().map_or(0.0, |(_, others)| {
-        others.iter().sum::<f32>() + spacing * others.len() as f32
-    });
-    (table_width - others).max(MESSAGE_MIN_WIDTH)
-}
-
-/// Lay out a log message at `width`. Wrap it or truncate it with an ellipsis.
-/// Prefix repeated messages with a dim `×count`.
-pub(crate) fn message_galley(
-    painter: &egui::Painter,
-    font: &egui::FontId,
-    width: f32,
-    wrap: bool,
-    color: egui::Color32,
-    count: usize,
-    message: &str,
-) -> std::sync::Arc<egui::Galley> {
-    use egui::text::{LayoutJob, TextFormat};
-    let mut job = LayoutJob::default();
-    job.wrap = match wrap {
-        true => egui::text::TextWrapping::wrap_at_width(width),
-        false => egui::text::TextWrapping::truncate_at_width(width),
-    };
-    if count > 1 {
-        let format = TextFormat::simple(font.clone(), color.gamma_multiply(0.7));
-        job.append(&format!("×{count} "), 0.0, format);
-    }
-    job.append(message, 0.0, TextFormat::simple(font.clone(), color));
-    painter.layout_job(job)
 }
 
 /// A captured log or trace entry that can collapse consecutive duplicates
