@@ -5,12 +5,15 @@
 //! - Whitespace-separated steps fill a cycle. `~` is a rest.
 //! - `[a b]` nests a subsequence in one step. `[a, b]` stacks sequences.
 //! - `<a b>` alternates its steps across cycles.
+//! - `{a b c, d e}` stacks sequences as a polymeter. Each plays at the
+//!   step rate of the first. `{a b c}%8` plays 8 steps per cycle instead.
 //! - `a*2` and `a/2` speed a step up or down.
 //! - `a@3` weights a step and `_` extends the previous step.
-//! - `a(3,8)` and `a(3,8,1)` apply a euclidean mask to the step.
+//! - `a(3,8)` and `a(3,8,1)` apply a euclidean mask to the step. Each
+//!   argument is an integer or a pattern of integers, as in `a(<3 5>,8)`.
 //! - Atoms parse as numbers when possible, exact rationals like `3/4`
 //!   included. A `/` directly between digits stays in the number. Other
-//!   atoms are symbols.
+//!   atoms are symbols. A symbol may hold a `:`, as in `bd:3`.
 //!
 //! Parsing happens at graph compile time in the `pat.mini` node, so the
 //! runtime never tokenizes. [`steel_src`] returns combinator source for
@@ -20,12 +23,12 @@
 use num_rational::Ratio;
 
 /// Characters that terminate a word and stand alone as tokens.
-const SPECIALS: &str = "[]<>(),*/@~";
+const SPECIALS: &str = "[]<>{}(),*/@~";
 
 /// Characters permitted inside word tokens, beyond alphanumerics. Words
 /// are emitted verbatim into steel source (numbers) or quoted as symbols,
 /// so the set excludes anything that could escape a symbol or literal.
-const WORD_EXTRAS: &str = "-_.#!?&=^+%~$";
+const WORD_EXTRAS: &str = "-_.#!?&=^+%~$:";
 
 #[derive(Debug, PartialEq)]
 enum Tok {
@@ -51,9 +54,12 @@ fn tokenize(src: &str) -> Option<Vec<Tok>> {
         let rational_slash = c == '/'
             && word.chars().last().is_some_and(|p| p.is_ascii_digit())
             && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+        // A % directly after } sets a polymeter's steps. Elsewhere it is a
+        // word character.
+        let steps_percent = c == '%' && i > 0 && chars[i - 1] == '}';
         if c.is_whitespace() {
             flush(&mut word, &mut toks);
-        } else if SPECIALS.contains(c) && !rational_slash {
+        } else if steps_percent || (SPECIALS.contains(c) && !rational_slash) {
             flush(&mut word, &mut toks);
             toks.push(Tok::Sym(c));
         } else if c.is_ascii_alphanumeric() || WORD_EXTRAS.contains(c) || rational_slash {
@@ -73,10 +79,19 @@ fn flush(word: &mut String, toks: &mut Vec<Tok>) {
     }
 }
 
+/// Parse terms until one of `closers`, left unconsumed, or exhaustion,
+/// into one pattern.
+fn seq<'t>(toks: &'t [Tok], closers: &[char]) -> Option<(String, &'t [Tok])> {
+    let (pairs, toks) = steps(toks, closers)?;
+    Some((assemble(pairs), toks))
+}
+
+/// Weighted steps, as `(weight, pattern-src)` pairs.
+type Steps = Vec<(Ratio<i64>, String)>;
+
 /// Parse terms until one of `closers`, left unconsumed, or exhaustion.
-/// Assembles with fastcat, or timecat when weighted.
-fn seq<'t>(mut toks: &'t [Tok], closers: &[char]) -> Option<(String, &'t [Tok])> {
-    let mut pairs: Vec<(Ratio<i64>, String)> = Vec::new();
+fn steps<'t>(mut toks: &'t [Tok], closers: &[char]) -> Option<(Steps, &'t [Tok])> {
+    let mut pairs: Steps = Vec::new();
     loop {
         match toks.first() {
             None => break,
@@ -93,10 +108,11 @@ fn seq<'t>(mut toks: &'t [Tok], closers: &[char]) -> Option<(String, &'t [Tok])>
             }
         }
     }
-    Some((assemble(pairs), toks))
+    Some((pairs, toks))
 }
 
-fn assemble(pairs: Vec<(Ratio<i64>, String)>) -> String {
+/// Assemble steps with fastcat, or timecat when weighted.
+fn assemble(pairs: Steps) -> String {
     let one = Ratio::from_integer(1);
     if pairs.is_empty() {
         "pat/silence".to_string()
@@ -146,15 +162,15 @@ fn term(toks: &[Tok]) -> Option<((Ratio<i64>, String), &[Tok])> {
                 toks = rest;
             }
             Some(Tok::Sym('(')) => {
-                let (k, rest) = int(&toks[1..])?;
+                let (k, rest) = euclid_arg(&toks[1..])?;
                 let rest = expect(rest, ',')?;
-                let (n, rest) = int(rest)?;
+                let (n, rest) = euclid_arg(rest)?;
                 let (r, rest) = match rest.first() {
-                    Some(Tok::Sym(',')) => int(&rest[1..])?,
-                    _ => (0, rest),
+                    Some(Tok::Sym(',')) => euclid_arg(&rest[1..])?,
+                    _ => (EuclidArg::Int(0), rest),
                 };
                 let rest = expect(rest, ')')?;
-                p = format!("(pat/euclid-with {p} {k} {n} {r})");
+                p = euclid(p, [(k, "k"), (n, "n"), (r, "r")]);
                 toks = rest;
             }
             _ => break,
@@ -163,11 +179,52 @@ fn term(toks: &[Tok]) -> Option<((Ratio<i64>, String), &[Tok])> {
     Some(((weight, p), toks))
 }
 
+/// A euclid argument: an integer, or the source of a pattern of integers.
+enum EuclidArg {
+    Int(i64),
+    Pat(String),
+}
+
+/// A euclid argument until `,` or `)`, left unconsumed. A lone number
+/// must be an integer. Anything else parses as a sequence.
+fn euclid_arg(toks: &[Tok]) -> Option<(EuclidArg, &[Tok])> {
+    match toks {
+        [Tok::Word(w), Tok::Sym(',' | ')'), ..] if parse_number(w).is_some() => {
+            int(toks).map(|(i, rest)| (EuclidArg::Int(i), rest))
+        }
+        _ => {
+            let (p, rest) = seq(toks, &[',', ')'])?;
+            (rest.len() < toks.len()).then_some((EuclidArg::Pat(p), rest))
+        }
+    }
+}
+
+/// Apply the euclidean mask to `p`. An integer argument goes in as it is.
+/// A pattern argument rebuilds the mask for each of its values, so the
+/// structure comes from whichever mask is current. A value that is not
+/// an integer yields silence.
+fn euclid(p: String, args: [(EuclidArg, &str); 3]) -> String {
+    let [k, n, r] = args.each_ref().map(|(arg, var)| match arg {
+        EuclidArg::Int(i) => i.to_string(),
+        EuclidArg::Pat(_) => format!("(exact {var})"),
+    });
+    let mut out = format!("(pat/euclid-with {p} {k} {n} {r})");
+    for (arg, var) in args.into_iter().rev() {
+        if let EuclidArg::Pat(src) = arg {
+            out = format!(
+                "(pat/inner-join (pat/map (lambda ({var}) (if (integer? {var}) {out} pat/silence)) {src}))"
+            );
+        }
+    }
+    out
+}
+
 fn factor(toks: &[Tok]) -> Option<(String, &[Tok])> {
     match toks.first()? {
         Tok::Sym('~') => Some(("pat/silence".to_string(), &toks[1..])),
         Tok::Sym('[') => group(&toks[1..]),
         Tok::Sym('<') => alt(&toks[1..]),
+        Tok::Sym('{') => poly(&toks[1..]),
         Tok::Word(w) if w != "_" => Some((atom(w)?, &toks[1..])),
         _ => None,
     }
@@ -207,6 +264,49 @@ fn group(mut toks: &[Tok]) -> Option<(String, &[Tok])> {
             _ => return None,
         }
     }
+}
+
+/// Comma-separated sequences until `}`, stacked as a polymeter. Each
+/// sequence plays at `base` steps per cycle, where `base` is the `%n`
+/// after the `}`, or the step count of the first sequence.
+fn poly(mut toks: &[Tok]) -> Option<(String, &[Tok])> {
+    // Each sequence with its step count, the sum of its weights.
+    let mut seqs = Vec::new();
+    loop {
+        let (pairs, rest) = steps(toks, &[',', '}'])?;
+        let count: Ratio<i64> = pairs.iter().map(|(w, _)| *w).sum();
+        seqs.push((count, assemble(pairs)));
+        let closer = rest.first()?;
+        toks = &rest[1..];
+        if *closer == Tok::Sym('}') {
+            break;
+        }
+    }
+    let zero = Ratio::from_integer(0);
+    let base = match toks.first() {
+        Some(Tok::Sym('%')) => {
+            let (n, rest) = ratio(&toks[1..])?;
+            toks = rest;
+            (n > zero).then_some(n)?
+        }
+        _ => seqs[0].0,
+    };
+    let mut ps: Vec<String> = seqs
+        .into_iter()
+        .map(|(count, p)| {
+            if count == zero || count == base {
+                p
+            } else {
+                format!("(pat/fast {} {p})", ratio_lit(base / count))
+            }
+        })
+        .collect();
+    let out = if ps.len() == 1 {
+        ps.remove(0)
+    } else {
+        format!("(pat/stack (list {}))", ps.join(" "))
+    };
+    Some((out, toks))
 }
 
 /// Terms until `>`, alternated one per cycle.
@@ -334,6 +434,21 @@ mod tests {
             steel_src("a@1/2 b").unwrap(),
             "(pat/timecat (list (list 1/2 (pat/pure 'a)) (list 1 (pat/pure 'b))))",
         );
+        // A lone polymeter sequence at its own step rate is the sequence.
+        assert_eq!(steel_src("{a b}").unwrap(), steel_src("[a b]").unwrap());
+        // A weight counts as that many steps.
+        assert_eq!(
+            steel_src("{a@3 b}%2").unwrap(),
+            "(pat/fast 1/2 (pat/timecat (list (list 3 (pat/pure 'a)) (list 1 (pat/pure 'b)))))",
+        );
+        // Outside a polymeter, % stays a word character.
+        assert_eq!(steel_src("a%b").unwrap(), "(pat/pure 'a%b)");
+        assert_eq!(
+            steel_src("bd(<3 5>,8)").unwrap(),
+            "(pat/inner-join (pat/map (lambda (k) (if (integer? k) \
+             (pat/euclid-with (pat/pure 'bd) (exact k) 8 0) pat/silence)) \
+             (pat/slowcat (list (pat/pure 3) (pat/pure 5)))))",
+        );
     }
 
     #[test]
@@ -351,6 +466,12 @@ mod tests {
             "bd\"quote",
             "bd(3,8",
             "[a,",
+            "{a b",
+            "{a b}%",
+            "{a b}%0",
+            "a b}",
+            "bd(,8)",
+            "bd(3,)",
         ] {
             assert!(steel_src(src).is_none(), "{src:?} should fail");
         }

@@ -87,6 +87,36 @@ fn notation_matches_combinators() {
             "(pat/fast 2 (pat/slowcat (list (pat/pure 'a) (pat/pure 'b))))",
             "0 2",
         ),
+        // A `:` stays inside the symbol.
+        ("bd:3", "(pat/pure (string->symbol \"bd:3\"))", "0 1"),
+        // A polymeter plays each sequence at the step rate of the first,
+        // so two steps take three slots.
+        (
+            "{a b c, d e}",
+            "(pat/stack (list (pat/fastcat (list (pat/pure 'a) (pat/pure 'b) (pat/pure 'c)))
+                              (pat/fastcat (list (pat/slowcat (list (pat/pure 'd) (pat/pure 'e)))
+                                                 (pat/slowcat (list (pat/pure 'e) (pat/pure 'd)))
+                                                 (pat/slowcat (list (pat/pure 'd) (pat/pure 'e)))))))",
+            "0 2",
+        ),
+        // `%n` sets the steps per cycle, so three steps take four slots.
+        (
+            "{a b c}%4",
+            "(pat/fastcat (list (pat/slowcat (list (pat/pure 'a) (pat/pure 'b) (pat/pure 'c)))
+                                (pat/slowcat (list (pat/pure 'b) (pat/pure 'c) (pat/pure 'a)))
+                                (pat/slowcat (list (pat/pure 'c) (pat/pure 'a) (pat/pure 'b)))
+                                (pat/slowcat (list (pat/pure 'a) (pat/pure 'b) (pat/pure 'c)))))",
+            "0 3",
+        ),
+        // Pattern arguments pick the euclid mask of each cycle. A value
+        // that is not an integer is silent.
+        (
+            "bd(<3 5 x>,8,<0 2 0>)",
+            "(pat/slowcat (list (pat/euclid-with (pat/pure 'bd) 3 8 0)
+                                (pat/euclid-with (pat/pure 'bd) 5 8 2)
+                                pat/silence))",
+            "0 3",
+        ),
     ];
     for (notation, combinators, span) in rows {
         assert_m_eq(&mut vm, notation, combinators, span);
