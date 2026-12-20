@@ -63,38 +63,17 @@ impl<'a> egui::Widget for ExprEdit<'a> {
             state.error = None;
         }
 
-        let theme = crate::syntax::Theme::of(ui);
-
         // At rest in the graph, the code is the node's text.
         if !fill && state.edit == Edit::Rest {
-            let response = code_label(ui, &theme, &state.code);
+            let response = code_label(ui, &state.code);
             ui.memory_mut(|m| m.data.insert_temp(code_id, state));
             return response;
         }
 
-        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-            super::code_galley(ui, &theme, buf.as_str(), wrap_width)
-        };
-
-        // `margin` is passed to both the editor and the width measurement. In
-        // the graph the field has none, so the code keeps its place as the
-        // field opens.
-        let font_id = egui::FontSelection::from(egui::TextStyle::Monospace).resolve(ui.style());
+        // Keep the code in place as the field opens in the graph.
         let margin = match fill {
             true => egui::Margin::symmetric(4, 2),
             false => egui::Margin::ZERO,
-        };
-        // Fill the pane in the detached view, or size to the widest line in
-        // the graph.
-        let (desired_width, desired_rows) = if fill {
-            let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
-            let rows = ((ui.available_height() / row_h).floor() as usize).max(1);
-            (ui.available_width(), rows)
-        } else {
-            (
-                super::code_edit_desired_width(ui, &theme, &state.code, margin),
-                1,
-            )
         };
 
         // The field keeps one outline width and no expansion in every state, so
@@ -112,19 +91,15 @@ impl<'a> egui::Widget for ExprEdit<'a> {
                     w.bg_stroke.width = width;
                     w.expansion = 0.0;
                 }
-                let mut edit = egui::TextEdit::multiline(&mut state.code)
-                    .id(id)
-                    .code_editor()
-                    .font(font_id)
-                    .margin(margin)
-                    .desired_rows(desired_rows)
-                    .desired_width(desired_width)
-                    .hint_text(HINT)
-                    .layouter(&mut layouter);
-                if !fill {
-                    edit = edit.frame(egui::Frame::NONE);
-                }
-                ui.add(edit)
+                super::code_edit(
+                    ui,
+                    id,
+                    &mut state.code,
+                    fill,
+                    margin,
+                    HINT,
+                    (!fill).then_some(egui::Frame::NONE),
+                )
             })
             .inner;
         if response.gained_focus() {
@@ -356,15 +331,15 @@ fn moved_inputs(from: &[String], to: &[String]) -> Option<Vec<Option<usize>>> {
 
 /// The code as the node's text, in the code colours and with its own lines.
 /// Code with no text shows the hint in the weak text colour.
-fn code_label(ui: &mut egui::Ui, theme: &crate::syntax::Theme, code: &str) -> egui::Response {
+fn code_label(ui: &mut egui::Ui, code: &str) -> egui::Response {
+    let theme = crate::syntax::Theme::of(ui);
     if code.is_empty() {
-        let font = egui::FontSelection::from(egui::TextStyle::Monospace).resolve(ui.style());
         let hint = egui::RichText::new(HINT)
-            .font(font)
+            .font(theme.font)
             .color(ui.visuals().weak_text_color());
         return ui.add(egui::Label::new(hint).selectable(false));
     }
-    let galley = super::code_galley(ui, theme, code, f32::INFINITY);
+    let galley = super::code_galley(ui, &theme, code, f32::INFINITY);
     ui.add(egui::Label::new(galley).selectable(false))
 }
 
