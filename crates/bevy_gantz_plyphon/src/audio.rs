@@ -148,15 +148,20 @@ pub fn on_worklet_thread() -> bool {
 /// cpal's AudioWorklet host on the web with the `audioworklet` feature. The
 /// default there is the deprecated ScriptProcessor-based Web Audio host, which
 /// runs audio on the main thread.
-fn output_host() -> cpal::Host {
+fn output_host() -> Option<cpal::Host> {
     #[cfg(all(target_arch = "wasm32", feature = "audioworklet"))]
     {
         cpal::host_from_id(cpal::HostId::AudioWorklet)
-            .expect("AudioWorklet host unavailable (the page must be cross-origin isolated)")
+            .inspect_err(|err| {
+                log::warn!(
+                    "bevy_gantz_plyphon: {err}. AudioWorklet requires cross-origin isolation."
+                );
+            })
+            .ok()
     }
     #[cfg(not(all(target_arch = "wasm32", feature = "audioworklet")))]
     {
-        cpal::default_host()
+        Some(cpal::default_host())
     }
 }
 
@@ -169,7 +174,7 @@ pub(super) fn build_dsp_engine(
     epoch: EvalEpoch,
     unit_registrars: &[UnitRegistrar],
 ) -> Option<DspEngine> {
-    let host = output_host();
+    let host = output_host()?;
     let device = host.default_output_device()?;
     // cpal's `Device` `Display` is its name. cpal 0.18 has no `Device::name`,
     // so `Display` is used.
