@@ -1,10 +1,10 @@
 // Tests for the Fn and Apply nodes. They provide first-class functions in gantz.
 
+use crate::common::{DebugNode, no_lookup, node_assert_eq};
 use gantz_core::compile::{entry_fn_name, entrypoint, push_pull_entrypoints};
 use gantz_core::node::{self, Apply, Fn, Node, Ref, WithPullEval, WithPushEval, graph};
 use gantz_core::{Edge, ROOT_STATE};
 use std::collections::HashMap;
-use std::fmt::Debug;
 use steel::SteelVal;
 use steel::steel_vm::engine::Engine;
 
@@ -19,13 +19,6 @@ fn node_int(i: i32) -> node::expr::Expr {
 fn node_list_single() -> node::expr::Expr {
     node::expr("(list $x)").unwrap()
 }
-
-fn node_assert_eq() -> node::expr::Expr {
-    node::expr("(assert! (equal? $l $r))").unwrap()
-}
-
-trait DebugNode: Debug + Node {}
-impl<T> DebugNode for T where T: Debug + Node {}
 
 /// Fails when the module defines a graph fn that no other definition names.
 fn assert_every_graph_fn_is_called(module: &[steel::parser::ast::ExprKind]) {
@@ -364,7 +357,6 @@ fn test_fn_captures_connected_inputs() {
 //    ------------------
 #[test]
 fn test_fn_binds_unfired_connected_inputs() {
-    let no_lookup = |_: &gantz_ca::ContentAddr| -> Option<&dyn Node> { None };
     let ctx = node::MetaCtx::new(&no_lookup);
 
     let mut g = petgraph::graph::DiGraph::new();

@@ -1,30 +1,13 @@
 //! Tests for the vm module. They cover single-program execution with a
 //! registered source, recompilation, and steel-error-to-node attribution.
 
+use crate::common::{DebugNode, Nested, no_lookup, node_int, node_push};
 use gantz_core::{
     Edge, ROOT_STATE,
     compile::{entry_fn_name, push_pull_entrypoints},
-    node::{self, Node, WithPushEval},
+    node,
 };
-use std::fmt::Debug;
 use steel::{SteelVal, steel_vm::engine::Engine};
-
-trait DebugNode: Debug + Node {}
-impl<T> DebugNode for T where T: Debug + Node {}
-
-type Nested = node::graph::Graph<Box<dyn DebugNode>>;
-
-fn no_lookup(_: &gantz_ca::ContentAddr) -> Option<&'static dyn Node> {
-    None
-}
-
-fn node_push() -> node::Push<node::Expr> {
-    node::expr("'()").unwrap().with_push_eval()
-}
-
-fn node_int(i: i32) -> node::Expr {
-    node::expr(format!("(begin $push {})", i)).unwrap()
-}
 
 // A counter. It increments its numeric state on every push, starting from 1.
 fn node_counter() -> node::Expr {

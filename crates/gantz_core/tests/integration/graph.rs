@@ -1,48 +1,15 @@
 // Tests for the graph module.
 
+use crate::common::{
+    DebugNode, no_lookup, node_add, node_assert_eq, node_int, node_number, node_push,
+};
 use gantz_core::compile::{
     Entrypoint, entry_fn_name, entrypoint, push_pull_entrypoints, push_source,
 };
 use gantz_core::node::{self, Node, WithPullEval, WithPushEval};
 use gantz_core::{Edge, ROOT_STATE};
-use std::fmt::Debug;
 use steel::SteelVal;
 use steel::steel_vm::engine::Engine;
-
-fn node_push() -> node::Push<node::Expr> {
-    node::expr("'()").unwrap().with_push_eval()
-}
-
-fn node_int(i: i32) -> node::Expr {
-    node::expr(format!("(begin $push {})", i)).unwrap()
-}
-
-fn node_add() -> node::Expr {
-    node::expr("(+ $l $r)").unwrap()
-}
-
-fn node_assert_eq() -> node::Expr {
-    node::expr("(assert! (equal? $l $r))").unwrap()
-}
-
-// Stores the received number in state and returns it.
-fn node_number() -> node::Expr {
-    node::expr(
-        "
-        (let ((x $x))
-          (set! state (if (number? x) x state))
-          state)
-    ",
-    )
-    .unwrap()
-}
-
-trait DebugNode: Debug + Node {}
-impl<T> DebugNode for T where T: Debug + Node {}
-
-fn no_lookup(_: &gantz_ca::ContentAddr) -> Option<&'static dyn Node> {
-    None
-}
 
 // Compile `g` with `eps`, load the module into a fresh VM and call each of
 // `calls` in order. Returns the VM for state queries.
