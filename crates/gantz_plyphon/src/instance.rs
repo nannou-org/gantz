@@ -219,6 +219,17 @@ pub struct GraphTemplate {
     pub outlets: Vec<Vec<(BusKey, usize)>>,
 }
 
+impl GraphTemplate {
+    /// The direct child variants to keep for [`instantiate`]. Pass these to
+    /// [`DefCache::retain_reachable`] for each live head.
+    pub fn child_variants(&self) -> impl Iterator<Item = &VariantKey> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::Instance(instance) => Some(&instance.variant),
+            Part::Region(_) => None,
+        })
+    }
+}
+
 /// A memoised cache of derived child templates, keyed by [`VariantKey`].
 #[derive(Default)]
 pub struct DefCache(HashMap<VariantKey, Arc<GraphTemplate>>);
@@ -237,6 +248,27 @@ impl DefCache {
     /// Insert a derived template.
     pub fn insert(&mut self, key: VariantKey, t: Arc<GraphTemplate>) {
         self.0.insert(key, t);
+    }
+
+    /// Discard variants unreachable from `roots`. Include the direct children
+    /// of every template that will be instantiated again with this cache.
+    /// Descendants of each retained variant stay cached even on a cache hit.
+    pub fn retain_reachable<'a>(&mut self, roots: impl IntoIterator<Item = &'a VariantKey>) {
+        fn keep(key: &VariantKey, old: &mut DefCache, live: &mut DefCache) {
+            // Moving the entry marks it visited without cloning its key.
+            if let Some((key, template)) = old.0.remove_entry(key) {
+                for child in template.child_variants() {
+                    keep(child, old, live);
+                }
+                live.insert(key, template);
+            }
+        }
+
+        let mut live = Self::new();
+        for root in roots {
+            keep(root, self, &mut live);
+        }
+        *self = live;
     }
 
     /// The number of cached variants.
@@ -967,8 +999,9 @@ where
 ///
 /// Instances dissolve. Each contributes its child template's regions at the
 /// instance's path prefix, so N instances of one child yield N spawns of the
-/// same shared defs with per-instance wiring. `cache` must be the cache the
-/// template derived against.
+/// same shared defs with per-instance wiring. Use the cache passed to
+/// [`derive_template`]. If calling [`DefCache::retain_reachable`] in between,
+/// include [`GraphTemplate::child_variants`] of this template among the roots.
 pub fn instantiate(template: &GraphTemplate, cache: &DefCache) -> Vec<ResolvedPart> {
     let mut out = Vec::new();
     instantiate_into(template, cache, &[], &[], &mut out);

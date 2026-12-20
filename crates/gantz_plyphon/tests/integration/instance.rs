@@ -230,6 +230,25 @@ fn two_instances_share_one_variant_with_independent_bindings() {
 }
 
 #[test]
+fn repeated_child_edits_only_keep_reachable_variants() {
+    let mut cache = DefCache::new();
+    let mut peak = 0;
+    for edit in 1..=u8::MAX {
+        let mut head = Graph::default();
+        head.add_node(N::Ref(ca(edit), 0, 0));
+        let map = HashMap::from([(ca(edit), sine_out_child())]);
+        let flat = flatten_with(&head, &map);
+        let children = flat_children(&map);
+        let template = derive_template(&flat, 1, &|c| children.get(c), &mut cache).unwrap();
+        peak = peak.max(cache.len());
+        cache.retain_reachable(template.child_variants());
+        assert_eq!(cache.len(), 1, "after edit {edit}");
+        assert_eq!(instantiate(&template, &cache).len(), 1);
+    }
+    assert_eq!(peak, 2, "only the old and new variants before reclamation");
+}
+
+#[test]
 fn distinct_children_produce_distinct_variants() {
     // Two instances of children with different content addresses produce two
     // distinct variants.
@@ -637,7 +656,9 @@ fn recursive_instantiate_prefixes_paths() {
     let mut g = Graph::<N>::default();
     let i1 = g.add_node(N::Ref(ca(1), 0, 0));
 
-    let (template, cache) = derive(&g, &map).expect("derive");
+    let (template, mut cache) = derive(&g, &map).expect("derive");
+    cache.retain_reachable(template.child_variants());
+    assert_eq!(cache.len(), 2, "retaining A also retains B");
     let resolved = instantiate(&template, &cache);
     assert_eq!(resolved.len(), 1, "one resolved part: B's region via A");
     let part = &resolved[0];

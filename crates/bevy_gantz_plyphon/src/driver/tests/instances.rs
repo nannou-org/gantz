@@ -68,6 +68,61 @@ fn two_instances_of_one_child_both_sound() {
     );
 }
 
+#[test]
+fn cache_keeps_shared_descendants_until_the_last_head_closes() {
+    use std::sync::Arc;
+
+    let instance = |addr| {
+        let mut graph = Graph::default();
+        graph.add_node(TestN::Ref(addr, 0, 0, false));
+        graph
+    };
+    let leaf = ca::ContentAddr([1; 32]);
+    let parent = ca::ContentAddr([2; 32]);
+    let edited = ca::ContentAddr([3; 32]);
+    let map = HashMap::from([
+        (leaf, sine_out_child()),
+        (parent, instance(leaf)),
+        (edited, instance(leaf)),
+    ]);
+    let (mut controller, _nrt, _world) = test_engine();
+    let mut state = HeadSynths::default();
+    let heads = entities(2);
+    let mut sync = |entity, addr| {
+        let graph = instance(addr);
+        let (flat, children) = flatten_head(&graph, &map);
+        structural_sync(
+            &mut controller,
+            &mut state,
+            &EMPTY_BUFFERS,
+            entity,
+            graph_addr(&graph),
+            &flat,
+            &children,
+            1,
+            48_000.0,
+            false,
+            None,
+        );
+        sweep(&mut controller, &mut state, Instant::now());
+        let key = state.heads[&entity].variants.iter().next().unwrap();
+        state.def_cache.get(key).unwrap()
+    };
+    let shared = sync(heads[0], parent);
+    assert!(Arc::ptr_eq(&shared, &sync(heads[1], parent)));
+    sync(heads[0], edited);
+    assert_eq!(state.def_cache.len(), 3, "two parents share one leaf");
+
+    retire_head(&mut controller, &mut state, heads[0]);
+    sweep(&mut controller, &mut state, Instant::now());
+    assert_eq!(state.def_cache.len(), 2);
+    assert_eq!(instantiate(&shared, &state.def_cache).len(), 1);
+
+    retire_head(&mut controller, &mut state, heads[1]);
+    sweep(&mut controller, &mut state, Instant::now());
+    assert!(state.def_cache.is_empty());
+}
+
 /// Editing the child respawns exactly its instances. The head's own region
 /// keeps its synth with its node id unchanged, while both instance spawns
 /// are replaced and the old pair fade out.
