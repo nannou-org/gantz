@@ -72,6 +72,16 @@ pub enum ConnState {
     Degraded,
 }
 
+impl Access {
+    /// Whether the authenticated peer may exchange session content.
+    pub fn allows(&self, peer: PeerId) -> bool {
+        match self {
+            Self::Public => true,
+            Self::Restricted(allowed) => allowed.contains(&peer),
+        }
+    }
+}
+
 impl SessionId {
     /// A fresh random session id.
     pub fn generate() -> Self {

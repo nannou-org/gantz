@@ -9,6 +9,8 @@
 //! mirrors each session's scoped closure into the served
 //! [`gantz_collab::SessionRegistry`] and broadcasts the changed tips.
 //! Fast-forwards and adoptions of received tips are never re-announced.
+//! Even without edits, [`announce`] periodically sends a scoped digest.
+//! Neighbours with different heads pull the list to recover missed tips.
 //!
 //! Inbound: [`poll`] drains the runtime, drives the want and fetch loop
 //! through `gantz_ca::sync::Staged` validation, applies completed closures

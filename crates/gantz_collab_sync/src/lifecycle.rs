@@ -4,7 +4,7 @@
 use crate::{SessionState, Sessions};
 use gantz_ca as ca;
 use gantz_collab::{
-    Access, Command, Handle, Infra, PROTO_VERSION, Role, Session, SessionEntry, SessionId,
+    Access, Command, Handle, Infra, PROTO_VERSION, PeerId, Role, Session, SessionEntry, SessionId,
     SessionRegistry, SessionTicket,
 };
 use std::fmt;
@@ -128,10 +128,16 @@ pub fn join_ticket(
             ours: PROTO_VERSION,
         });
     }
+    // The host need not list itself among the guests. It must still be
+    // able to exchange scoped heads and fetch edits from a guest.
+    let mut access = ticket.access.clone();
+    if let Access::Restricted(allowed) = &mut access {
+        allowed.extend(ticket.hosts.iter().map(|host| PeerId(*host.id.as_bytes())));
+    }
     let session = Session {
         id: ticket.session,
         branch: ticket.name.clone(),
-        access: ticket.access.clone(),
+        access,
         resolutions: ticket.resolutions,
         role: Role::Guest,
     };
@@ -141,6 +147,7 @@ pub fn join_ticket(
         store: SessionRegistry::default(),
     }));
     let mut state = SessionState::new(session);
+    state.joining = true;
     let branch: ca::Name = ticket.name.parse().expect("names parse infallibly");
     if registry.head(&branch).is_none() {
         let graph = ca::DataGraph::default();

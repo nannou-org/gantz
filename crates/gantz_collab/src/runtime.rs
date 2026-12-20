@@ -164,6 +164,8 @@ pub enum Command {
     Update {
         session: SessionId,
         heads: Vec<(Name, CommitAddr)>,
+        /// Names that left the session scope.
+        removed: Vec<Name>,
         commits: Vec<(CommitAddr, Commit)>,
         graphs: Vec<(GraphAddr, DataGraph)>,
         sections: Vec<SectionEntry>,
@@ -184,6 +186,8 @@ pub enum Command {
     Forget(SessionId),
     /// Broadcast a message on a session's gossip topic.
     Broadcast { session: SessionId, msg: GossipMsg },
+    /// Pull the scoped heads from a gossip neighbour. Emits [`Event::Heads`].
+    FetchHeads { session: SessionId, from: PeerId },
     /// Fetch objects from a peer over the request plane. Emits
     /// [`Event::Objects`] or [`Event::FetchFailed`]. For a linked vault,
     /// `session` is the vault's id.
@@ -241,6 +245,12 @@ pub enum Event {
         session: SessionId,
         from: PeerId,
         msg: GossipMsg,
+    },
+    /// The result of a [`Command::FetchHeads`] request.
+    Heads {
+        session: SessionId,
+        from: PeerId,
+        result: Result<Vec<(Name, CommitAddr)>, String>,
     },
     /// Objects fetched from a peer, answering the [`Command::Fetch`] for
     /// `want`. The response holds the wanted objects the peer had.
@@ -692,6 +702,7 @@ async fn drive(
             Command::Update {
                 session,
                 heads,
+                removed,
                 commits,
                 graphs,
                 sections,
@@ -706,6 +717,10 @@ async fn drive(
                     store::merge(&mut entry.store, heads, commits, graphs, sections, blobs);
                 if let Err(e) = result {
                     log::warn!("collab: update rejected: {e}");
+                    continue;
+                }
+                for name in removed {
+                    entry.store.remove_head(&name);
                 }
             }
             Command::Forget(session) => {
@@ -775,10 +790,35 @@ async fn drive(
                 let Some(sender) = senders.get_mut(&session) else {
                     continue;
                 };
-                let bytes = proto::encode(&msg);
-                if let Err(e) = sender.broadcast(bytes.into()).await {
+                let bytes = proto::encode(&msg).into();
+                // A neighbour can pull the advertised heads directly from
+                // the authenticated sender. A forwarder may lack them.
+                let result = match msg {
+                    GossipMsg::Digest { .. } => sender.broadcast_neighbors(bytes).await,
+                    _ => sender.broadcast(bytes).await,
+                };
+                if let Err(e) = result {
                     error(Some(session), format!("gossip broadcast failed: {e}")).await;
                 }
+            }
+            Command::FetchHeads { session, from } => {
+                let addr = dial_addr(&bootstrap, session, from);
+                let endpoint = endpoint.clone();
+                let evt_tx = evt_tx.clone();
+                let conns = conns.clone();
+                n0_future::task::spawn(async move {
+                    let result = match addr {
+                        Ok(addr) => fetch_heads(&endpoint, &conns, addr, session).await,
+                        Err(e) => Err(e),
+                    };
+                    let _ = evt_tx
+                        .send(Event::Heads {
+                            session,
+                            from,
+                            result,
+                        })
+                        .await;
+                });
             }
             Command::Fetch {
                 session,
@@ -1110,10 +1150,7 @@ async fn subscribe(
                 },
                 Ok(TopicEvent::Lagged) => Event::Error {
                     session: Some(session),
-                    // Dropped tips re-heal on the next `Tips` announcement.
-                    // Anti-entropy `Digest` and `Heads` pulls are reserved
-                    // wire slots, not yet implemented.
-                    message: "gossip lagged; dropped messages re-heal on the next announce"
+                    message: "gossip lagged. The next digest will check for missed tips"
                         .to_string(),
                 },
                 Err(e) => Event::Error {
@@ -1222,6 +1259,24 @@ async fn request(
         exchange(&conn, req).await
     })
     .await
+}
+
+/// Bound the whole pull, including the initial dial and any reconnect.
+async fn fetch_heads(
+    endpoint: &Endpoint,
+    conns: &ConnCache,
+    addr: EndpointAddr,
+    session: SessionId,
+) -> Result<Vec<(Name, CommitAddr)>, String> {
+    let req = SyncRequest::Heads { session };
+    let pull = request(endpoint, conns, addr, &req);
+    match n0_future::time::timeout(Duration::from_secs(10), pull).await {
+        Ok(Ok(SyncResponse::Heads { heads })) => Ok(heads),
+        Ok(Ok(SyncResponse::Denied { reason })) => Err(format!("heads denied: {reason}")),
+        Ok(Ok(_)) => Err("unexpected heads response".to_string()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("heads request timed out".to_string()),
+    }
 }
 
 /// Write one frame to a long-lived stream. A little-endian `u32` length,

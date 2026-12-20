@@ -9,6 +9,7 @@ use gantz_collab::{
 };
 use std::time::Duration;
 
+mod digest;
 mod vault;
 mod vault_convergence;
 

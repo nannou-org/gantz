@@ -24,7 +24,7 @@
 
 use crate::{
     proto::{self, Object, ObjectRef, Objects, Want},
-    session::{Access, PeerId, Session, SessionId},
+    session::{PeerId, Session, SessionId},
     vault::{NameState, VaultEntry, VaultId, WatchMsg},
 };
 use gantz_ca::{
@@ -80,10 +80,7 @@ pub(crate) struct Shared(Arc<Mutex<SharedState>>);
 impl SessionEntry {
     /// Whether `peer` may read this session's content.
     pub fn allows(&self, peer: PeerId) -> bool {
-        match &self.session.access {
-            Access::Public => true,
-            Access::Restricted(allowed) => allowed.contains(&peer),
-        }
+        self.session.access.allows(peer)
     }
 }
 
