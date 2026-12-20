@@ -1,37 +1,12 @@
 //! Tests mapping emitted module source text back to graph nodes via the
 //! compile::SourceMap.
 
+use crate::common::{DebugNode, Nested, no_lookup, node_add, node_int, node_mul, node_push};
 use gantz_core::{
     Edge,
     compile::{Name, SourceMap, push_pull_entrypoints},
-    node::{self, Node, WithPushEval},
+    node,
 };
-use std::fmt::Debug;
-
-fn node_push() -> node::Push<node::Expr> {
-    node::expr("'()").unwrap().with_push_eval()
-}
-
-fn node_int(i: i32) -> node::Expr {
-    node::expr(format!("(begin $push {})", i)).unwrap()
-}
-
-fn node_mul() -> node::Expr {
-    node::expr("(* $l $r)").unwrap()
-}
-
-fn node_add() -> node::Expr {
-    node::expr("(+ $l $r)").unwrap()
-}
-
-trait DebugNode: Debug + Node {}
-impl<T> DebugNode for T where T: Debug + Node {}
-
-type Nested = node::graph::Graph<Box<dyn DebugNode>>;
-
-fn no_lookup(_: &gantz_ca::ContentAddr) -> Option<&'static dyn Node> {
-    None
-}
 
 // A nested graph that multiplies two inlets, driven by a push at the root.
 //

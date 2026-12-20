@@ -15,10 +15,30 @@
 //! See the [`CaHash`](derive.CaHash.html) macro documentation for details.
 
 use proc_macro::TokenStream;
-use quote::quote;
+use quote::{format_ident, quote};
+use std::collections::HashSet;
 use syn::{
-    Data, DeriveInput, Fields, GenericParam, Generics, Ident, Index, Lit, Meta, parse_macro_input,
+    Attribute, Data, DeriveInput, Fields, Ident, LitStr, Member, TypePath,
+    ext::IdentExt,
+    parse_macro_input,
+    visit::{self, Visit},
 };
+
+#[derive(Default)]
+struct UsedTypes(HashSet<Ident>);
+
+impl<'ast> Visit<'ast> for UsedTypes {
+    fn visit_type_path(&mut self, ty: &'ast TypePath) {
+        // Only a relative path can start with a parameter, as in T::Item.
+        if ty.qself.is_none()
+            && ty.path.leading_colon.is_none()
+            && let Some(first) = ty.path.segments.first()
+        {
+            self.0.insert(first.ident.unraw());
+        }
+        visit::visit_type_path(self, ty);
+    }
+}
 
 /// Derive macro for `CaHash`.
 ///
@@ -82,7 +102,7 @@ use syn::{
 ///
 /// ```ignore
 /// // Note: Only `N` gets a CaHash bound since Env and S are in skipped fields.
-/// impl<N: gantz_ca::CaHash> gantz_ca::CaHash for State<Env, N, S> {
+/// impl<Env, N: gantz_ca::CaHash, S> gantz_ca::CaHash for State<Env, N, S> {
 ///     fn hash(&self, hasher: &mut gantz_ca::Hasher) {
 ///         hasher.update("gantz.state".as_bytes());
 ///         gantz_ca::CaHash::hash(&self.node, hasher);
@@ -125,7 +145,7 @@ use syn::{
 ///
 /// # Errors
 ///
-/// Compilation fails for a union type.
+/// Compilation fails for unions and for invalid or duplicate `cahash` attributes.
 #[proc_macro_derive(CaHash, attributes(cahash))]
 pub fn derive_ca_hash(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -135,15 +155,16 @@ pub fn derive_ca_hash(input: TokenStream) -> TokenStream {
     }
 }
 
-fn derive_ca_hash_impl(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+fn derive_ca_hash_impl(mut input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let name = &input.ident;
-    let discriminator = find_discriminator(&input);
-    let generics = add_ca_hash_bounds(&input.generics, &input.data);
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-
+    let discriminator = find_discriminator(&input)?;
+    let mut used = UsedTypes::default();
     let hash_body = match &input.data {
-        Data::Struct(data) => generate_struct_hash(&data.fields)?,
-        Data::Enum(data) => generate_enum_hash(data)?,
+        Data::Struct(data) => {
+            let members = hashed_fields(&data.fields, &mut used)?;
+            quote! { #(gantz_ca::CaHash::hash(&self.#members, hasher);)* }
+        }
+        Data::Enum(data) => generate_enum_hash(data, &mut used)?,
         Data::Union(_) => {
             return Err(syn::Error::new_spanned(
                 input,
@@ -152,6 +173,12 @@ fn derive_ca_hash_impl(input: DeriveInput) -> syn::Result<proc_macro2::TokenStre
         }
     };
 
+    for param in input.generics.type_params_mut() {
+        if used.0.contains(&param.ident.unraw()) {
+            param.bounds.push(syn::parse_quote!(gantz_ca::CaHash));
+        }
+    }
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let discriminator_hash = discriminator.map(|d| {
         quote! { hasher.update(#d.as_bytes()); }
     });
@@ -166,194 +193,137 @@ fn derive_ca_hash_impl(input: DeriveInput) -> syn::Result<proc_macro2::TokenStre
     })
 }
 
-/// Find the `#[cahash("discriminator")]` attribute, if present.
-fn find_discriminator(input: &DeriveInput) -> Option<String> {
-    for attr in &input.attrs {
-        if attr.path().is_ident("cahash") {
-            if let Ok(Lit::Str(s)) = attr.parse_args::<Lit>() {
-                return Some(s.value());
-            }
-        }
+fn cahash_attr(attrs: &[Attribute]) -> syn::Result<Option<&Attribute>> {
+    let mut attrs = attrs.iter().filter(|attr| attr.path().is_ident("cahash"));
+    let first = attrs.next();
+    if let Some(duplicate) = attrs.next() {
+        return Err(syn::Error::new_spanned(
+            duplicate,
+            "duplicate `cahash` attribute",
+        ));
     }
-    None
+    Ok(first)
 }
 
-/// Add `CaHash` bounds to type parameters that are used in non-skipped fields.
-fn add_ca_hash_bounds(generics: &Generics, data: &Data) -> Generics {
-    let mut generics = generics.clone();
-
-    let type_params: Vec<Ident> = generics
-        .params
-        .iter()
-        .filter_map(|p| {
-            if let GenericParam::Type(t) = p {
-                Some(t.ident.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let used_params: Vec<&Ident> = match data {
-        Data::Struct(data) => collect_used_type_params(&data.fields, &type_params),
-        Data::Enum(data) => {
-            let mut used = Vec::new();
-            for variant in &data.variants {
-                used.extend(collect_used_type_params(&variant.fields, &type_params));
-            }
-            used
-        }
-        Data::Union(_) => vec![],
+fn find_discriminator(input: &DeriveInput) -> syn::Result<Option<LitStr>> {
+    let Some(attr) = cahash_attr(&input.attrs)? else {
+        return Ok(None);
     };
+    match attr.parse_args::<LitStr>() {
+        Ok(lit) if lit.suffix().is_empty() => Ok(Some(lit)),
+        _ => Err(syn::Error::new_spanned(
+            attr,
+            r#"expected `#[cahash("discriminator")]` on a type"#,
+        )),
+    }
+}
 
-    for param in &mut generics.params {
-        if let GenericParam::Type(type_param) = param {
-            if used_params.iter().any(|p| *p == &type_param.ident) {
-                type_param.bounds.push(syn::parse_quote!(gantz_ca::CaHash));
+fn hashed_fields(fields: &Fields, used: &mut UsedTypes) -> syn::Result<Vec<Member>> {
+    let mut members = Vec::new();
+    for (field, member) in fields.iter().zip(fields.members()) {
+        if let Some(attr) = cahash_attr(&field.attrs)? {
+            if attr
+                .parse_args::<Ident>()
+                .is_ok_and(|ident| ident == "skip")
+            {
+                continue;
             }
+            return Err(syn::Error::new_spanned(
+                attr,
+                "expected `#[cahash(skip)]` on a field",
+            ));
         }
+        used.visit_type(&field.ty);
+        members.push(member);
     }
-
-    generics
+    Ok(members)
 }
 
-/// Collect type parameter identifiers used in non-skipped fields.
-fn collect_used_type_params<'a>(fields: &Fields, type_params: &'a [Ident]) -> Vec<&'a Ident> {
-    let mut used = Vec::new();
-
-    for field in fields.iter() {
-        if should_skip_field(field) {
-            continue;
+fn generate_enum_hash(
+    data: &syn::DataEnum,
+    used: &mut UsedTypes,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let mut arms = Vec::new();
+    for (i, variant) in data.variants.iter().enumerate() {
+        if let Some(attr) = cahash_attr(&variant.attrs)? {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "`cahash` is not supported on enum variants",
+            ));
         }
-
-        // Match each type parameter by name against the field type's tokens.
-        let ty_string = quote!(#field.ty).to_string();
-        for param in type_params {
-            if ty_string.contains(&param.to_string()) {
-                used.push(param);
-            }
-        }
-    }
-
-    used
-}
-
-/// Check if a field has `#[cahash(skip)]`.
-fn should_skip_field(field: &syn::Field) -> bool {
-    for attr in &field.attrs {
-        if attr.path().is_ident("cahash") {
-            if let Ok(Meta::Path(path)) = attr.parse_args::<Meta>() {
-                if path.is_ident("skip") {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Generate hash calls for struct fields.
-fn generate_struct_hash(fields: &Fields) -> syn::Result<proc_macro2::TokenStream> {
-    match fields {
-        Fields::Named(fields) => {
-            let hash_calls = fields
-                .named
-                .iter()
-                .filter(|f| !should_skip_field(f))
-                .map(|f| {
-                    let name = &f.ident;
-                    quote! {
-                        gantz_ca::CaHash::hash(&self.#name, hasher);
-                    }
-                });
-            Ok(quote! { #(#hash_calls)* })
-        }
-        Fields::Unnamed(fields) => {
-            let hash_calls = fields
-                .unnamed
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| !should_skip_field(f))
-                .map(|(i, _)| {
-                    let index = Index::from(i);
-                    quote! {
-                        gantz_ca::CaHash::hash(&self.#index, hasher);
-                    }
-                });
-            Ok(quote! { #(#hash_calls)* })
-        }
-        Fields::Unit => Ok(quote! {}),
-    }
-}
-
-/// Generate hash calls for enum variants.
-fn generate_enum_hash(data: &syn::DataEnum) -> syn::Result<proc_macro2::TokenStream> {
-    let arms = data.variants.iter().enumerate().map(|(i, variant)| {
-        let variant_name = &variant.ident;
+        let name = &variant.ident;
         let tag = i as u8;
-
-        match &variant.fields {
-            Fields::Unit => {
-                quote! {
-                    Self::#variant_name => {
-                        hasher.update(&[#tag]);
-                    }
-                }
+        let members = hashed_fields(&variant.fields, used)?;
+        let bindings: Vec<_> = (0..members.len()).map(|i| format_ident!("f{i}")).collect();
+        arms.push(quote! {
+            Self::#name { #(#members: #bindings,)* .. } => {
+                hasher.update(&[#tag]);
+                #(gantz_ca::CaHash::hash(#bindings, hasher);)*
             }
-            Fields::Unnamed(fields) => {
-                let bindings: Vec<_> = (0..fields.unnamed.len())
-                    .map(|i| {
-                        let name = Ident::new(&format!("f{}", i), proc_macro2::Span::call_site());
-                        name
-                    })
-                    .collect();
-                let hash_calls = fields
-                    .unnamed
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| !should_skip_field(f))
-                    .map(|(i, _)| {
-                        let binding = &bindings[i];
-                        quote! {
-                            gantz_ca::CaHash::hash(#binding, hasher);
-                        }
-                    });
-                quote! {
-                    Self::#variant_name(#(#bindings),*) => {
-                        hasher.update(&[#tag]);
-                        #(#hash_calls)*
-                    }
-                }
-            }
-            Fields::Named(fields) => {
-                let field_names: Vec<_> = fields
-                    .named
-                    .iter()
-                    .map(|f| f.ident.as_ref().unwrap())
-                    .collect();
-                let hash_calls = fields
-                    .named
-                    .iter()
-                    .filter(|f| !should_skip_field(f))
-                    .map(|f| {
-                        let name = &f.ident;
-                        quote! {
-                            gantz_ca::CaHash::hash(#name, hasher);
-                        }
-                    });
-                quote! {
-                    Self::#variant_name { #(#field_names),* } => {
-                        hasher.update(&[#tag]);
-                        #(#hash_calls)*
-                    }
-                }
-            }
-        }
-    });
-
+        });
+    }
     Ok(quote! {
         match self {
             #(#arms)*
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    #[test]
+    fn bounds_ignore_field_names_and_attributes() {
+        let input = parse_quote! {
+            struct Record<T, U, V> {
+                #[doc = "T"]
+                U: V,
+                #[cahash(skip)]
+                cache: (T, U),
+            }
+        };
+        let tokens = derive_ca_hash_impl(input).unwrap();
+        let output: syn::ItemImpl = syn::parse2(tokens).unwrap();
+        let bounded: Vec<_> = output
+            .generics
+            .type_params()
+            .filter(|param| !param.bounds.is_empty())
+            .map(|param| param.ident.to_string())
+            .collect();
+        assert_eq!(bounded, ["V"]);
+    }
+
+    #[test]
+    fn rejects_invalid_attributes() {
+        let cases = [
+            (parse_quote! { #[cahash(123)] struct A; }, "discriminator"),
+            (parse_quote! { #[cahash] struct A; }, "discriminator"),
+            (
+                parse_quote! { #[cahash("a")] #[cahash("b")] struct A; },
+                "duplicate",
+            ),
+            (
+                parse_quote! { struct A { #[cahash(sikp)] x: u8 } },
+                "#[cahash(skip)]",
+            ),
+            (
+                parse_quote! { struct A(#[cahash(skip)] #[cahash(skip)] u8); },
+                "duplicate",
+            ),
+            (
+                parse_quote! { enum A { B(#[cahash(skip, extra)] u8) } },
+                "#[cahash(skip)]",
+            ),
+            (
+                parse_quote! { enum A { #[cahash(skip)] B } },
+                "enum variants",
+            ),
+        ];
+        for (input, expected) in cases {
+            let error = derive_ca_hash_impl(input).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
 }

@@ -1,6 +1,7 @@
 //! Tests that the node wrappers forward the wrapped node's role and nested
 //! nodes.
 
+use crate::common::no_lookup;
 use gantz_core::node::graph::Graph;
 use gantz_core::node::{
     self, Delay, MetaCtx, Node, NodeState, Pull, Push, Role, State, Visitor, visit,
@@ -27,10 +28,6 @@ impl Visitor for Count {
     }
 }
 
-fn no_node(_: &gantz_ca::ContentAddr) -> Option<&'static dyn Node> {
-    None
-}
-
 /// A graph node with two nested nodes.
 fn nested() -> Graph<Box<dyn Node>> {
     let mut g: Graph<Box<dyn Node>> = Graph::default();
@@ -42,12 +39,12 @@ fn nested() -> Graph<Box<dyn Node>> {
 /// The number of nodes that a visit from `node` reaches, `node` included.
 fn visited(node: &dyn Node) -> usize {
     let mut count = Count::default();
-    node::visit(visit::Ctx::new(&no_node, &[0], &[]), node, &mut count);
+    node::visit(visit::Ctx::new(&no_lookup, &[0], &[]), node, &mut count);
     count.0
 }
 
 fn role(node: &dyn Node) -> Role {
-    node.role(MetaCtx::new(&no_node))
+    node.role(MetaCtx::new(&no_lookup))
 }
 
 #[test]

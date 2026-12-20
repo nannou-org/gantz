@@ -1,49 +1,15 @@
 //! Tests for the [`compile::Config`] toggles.
 
+use crate::common::{
+    DebugNode, Nested, no_lookup, node_begin_assert_eq, node_int, node_mul, node_number, node_push,
+};
 use gantz_core::{
     Edge,
     compile::{Config, entry_fn_name, push_pull_entrypoints},
-    node::{self, Node, WithPushEval},
+    node,
 };
-use std::fmt::Debug;
-
-fn node_push() -> node::Push<node::Expr> {
-    node::expr("'()").unwrap().with_push_eval()
-}
-
-fn node_int(i: i32) -> node::Expr {
-    node::expr(format!("(begin $push {})", i)).unwrap()
-}
-
-fn node_mul() -> node::Expr {
-    node::expr("(* $l $r)").unwrap()
-}
-
-fn node_assert_eq() -> node::Expr {
-    node::expr("(begin (assert! (equal? $l $r)))").unwrap()
-}
-
-// Stores the received number in state and returns it.
-fn node_number() -> node::Expr {
-    node::expr(
-        "
-        (let ((x $x))
-          (set! state (if (number? x) x state))
-          state)
-    ",
-    )
-    .unwrap()
-}
-
-trait DebugNode: Debug + Node {}
-impl<T> DebugNode for T where T: Debug + Node {}
-
-fn no_lookup(_: &gantz_ca::ContentAddr) -> Option<&'static dyn Node> {
-    None
-}
 
 type TestGraph = petgraph::graph::DiGraph<Box<dyn DebugNode>, Edge, usize>;
-type Nested = node::graph::Graph<Box<dyn DebugNode>>;
 
 // A graph that exercises both toggles. A reachable push chain runs through a
 // nested graph. The `mul` node with id 4 and the stateful `number` node with
@@ -80,7 +46,7 @@ fn test_graph() -> TestGraph {
     let push = g.add_node(Box::new(node_push()) as Box<dyn DebugNode>);
     let one = g.add_node(Box::new(node_int(1)) as Box<_>);
     let nested = g.add_node(Box::new(inner) as Box<_>);
-    let assert_eq = g.add_node(Box::new(node_assert_eq()) as Box<_>);
+    let assert_eq = g.add_node(Box::new(node_begin_assert_eq()) as Box<_>);
     let _orphan = g.add_node(Box::new(node_mul()) as Box<_>);
     let _stateful_orphan = g.add_node(Box::new(node_number()) as Box<_>);
     g.add_edge(push, one, Edge::from((0, 0)));

@@ -1,21 +1,16 @@
 //! Tests related to node statefulness.
 
+use crate::common::{DebugNode, Nested, no_lookup, node_push};
 use gantz_core::{
     Edge, ROOT_STATE,
     compile::{entry_fn_name, entrypoint, push_pull_entrypoints},
-    node::{self, Node, NodeState, WithPushEval, WithStateType},
+    node::{self, Node, NodeState, WithStateType},
 };
-use std::fmt::Debug;
 use steel::{
     SteelVal,
     steel_vm::{engine::Engine, register_fn::RegisterFn},
 };
 use steel_derive::Steel;
-
-/// Simple node for pushing evaluation through the graph.
-fn node_push() -> node::Push<node::Expr> {
-    node::expr("'()").unwrap().with_push_eval()
-}
 
 // A counter node. It increases its `u32` state by `1` on every input of any
 // type.
@@ -62,13 +57,6 @@ impl NodeState for Counter {
         vm.register_fn("counter-increment", Self::increment);
         vm.register_fn("counter-value", Self::value);
     }
-}
-
-trait DebugNode: Debug + Node {}
-impl<T> DebugNode for T where T: Debug + Node {}
-
-fn no_lookup(_: &gantz_ca::ContentAddr) -> Option<&'static dyn Node> {
-    None
 }
 
 // The simplest test graph for state.
@@ -459,7 +447,6 @@ fn a_node_that_only_reads_state_is_not_written_back() {
 #[test]
 fn nested_ref_instances_have_independent_state() {
     use gantz_core::node::Ref;
-    type Nested = node::graph::Graph<Box<dyn DebugNode>>;
 
     // The nested graph chains inlet, counter and outlet. Each evaluation
     // increments the counter's state.

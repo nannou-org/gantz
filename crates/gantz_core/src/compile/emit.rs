@@ -25,6 +25,7 @@ use crate::{
         NodeConf, NodeConns,
         codegen::StateUse,
         ir::{Arg, Arm, Atom, Body, NodeCall, Step, Subject, Tail, Var},
+        lower::OutletVal,
         names::{STATE, join_name, node_fn_name, pair_name, var_name},
     },
     node,
@@ -35,6 +36,9 @@ use steel::{parser::ast::ExprKind, steel_vm::engine::Engine};
 /// The sentinel value marking a value that did not fire. See
 /// [`Atom::Unfired`].
 const UNFIRED: &str = "'%gantz-unfired";
+
+/// Keep each word of the fired signature within a native Steel integer.
+const SIG_BITS: usize = isize::BITS as usize - 1;
 
 /// A structurally built s-expression, displayed as Steel source.
 #[derive(Clone, Debug)]
@@ -443,18 +447,13 @@ fn tail_sexp(tail: &Tail) -> Sexp {
 /// result is then the outlet values directly. That is raw for one outlet, a
 /// `(list ...)` for several, and `'()` for none. Otherwise the result is
 /// `(list branch-ix value)`. The fired signature selects the pattern index.
-/// It is the sum of `2^i` for each fired outlet, with conditional outlets
-/// tested against the unfired sentinel. That pattern's active outlets shape
-/// the value. This mirrors the `Node::branches` contract.
-pub(crate) fn level_result_sexp(
-    outlets: &[crate::compile::lower::OutletVal],
-    patterns: &[node::Conns],
-) -> Sexp {
-    let atom = |o: &crate::compile::lower::OutletVal| match o.atom {
+/// The active outlets of that pattern shape the value per `Node::branches`.
+pub(crate) fn level_result_sexp(outlets: &[OutletVal], patterns: &[node::Conns]) -> Sexp {
+    let atom = |o: &OutletVal| match o.atom {
         Some(ref atom) => atom_sexp(atom),
         None => unit(),
     };
-    let shaped = |active: Vec<&crate::compile::lower::OutletVal>| match active.as_slice() {
+    let shaped = |active: Vec<&OutletVal>| match active.as_slice() {
         [] => unit(),
         [o] => atom(o),
         os => l(std::iter::once(a("list")).chain(os.iter().map(|o| atom(o)))),
@@ -464,41 +463,32 @@ pub(crate) fn level_result_sexp(
         return shaped(outlets.iter().collect());
     }
 
-    // The fired signature. Constant terms for unconditionally-fired outlets
-    // and a sentinel test for conditional ones.
-    let mut base: u128 = 0;
-    let mut terms: Vec<Sexp> = Vec::new();
-    for (i, o) in outlets.iter().enumerate() {
-        match (o.atom, o.conditional) {
-            (None, _) => {}
-            (Some(_), false) => base += 1 << i,
-            (Some(atom), true) => terms.push(l([
-                a("if"),
-                unfired_test(&atom),
-                a("0"),
-                a((1u128 << i).to_string()),
-            ])),
-        }
-    }
-    let sig_expr = match (base, terms.len()) {
-        (b, 0) => a(b.to_string()),
-        (0, 1) => terms.pop().unwrap(),
-        (b, _) => {
-            let mut items = vec![a("+"), a(b.to_string())];
-            items.extend(terms);
-            Sexp::L(items)
-        }
-    };
-
-    // The unique signature of a pattern's active outlets.
-    let signature = |conns: &node::Conns| -> u128 {
-        (0..outlets.len())
-            .filter(|&i| conns.get(i).unwrap_or(false))
-            .map(|i| 1u128 << i)
-            .sum()
+    let words: Vec<_> = outlets
+        .chunks(SIG_BITS)
+        .enumerate()
+        .map(|(i, chunk)| (format!("%gantz-sig-{i}"), signature_word(chunk)))
+        .collect();
+    let matches = |conns: &node::Conns| {
+        words
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, (name, _))| {
+                let bits = conns
+                    .iter()
+                    .skip(i * SIG_BITS)
+                    .take(SIG_BITS)
+                    .enumerate()
+                    .fold(0usize, |bits, (bit, fired)| {
+                        bits | ((fired as usize) << bit)
+                    });
+                l([a("="), a(name), a(bits.to_string())])
+            })
+            .reduce(|rest, test| l([a("if"), test, rest, a("#f")]))
+            .expect("distinct patterns require outlets")
     };
     let pattern_value = |conns: &node::Conns| -> Sexp {
-        let active: Vec<&crate::compile::lower::OutletVal> = outlets
+        let active = outlets
             .iter()
             .enumerate()
             .filter_map(|(i, o)| conns.get(i).unwrap_or(false).then_some(o))
@@ -516,16 +506,39 @@ pub(crate) fn level_result_sexp(
     for k in (0..last).rev() {
         expr = l([
             a("if"),
-            l([
-                a("="),
-                a("%gantz-sig"),
-                a(signature(&patterns[k]).to_string()),
-            ]),
+            matches(&patterns[k]),
             l([a("list"), a(k.to_string()), pattern_value(&patterns[k])]),
             expr,
         ]);
     }
-    l([a("let"), l([l([a("%gantz-sig"), sig_expr])]), expr])
+    let_sexp(words, expr)
+}
+
+/// One bit per fired outlet. Only conditional outlets need a sentinel test.
+fn signature_word(outlets: &[OutletVal]) -> Sexp {
+    let mut base: usize = 0;
+    let mut terms = Vec::new();
+    for (i, o) in outlets.iter().enumerate() {
+        match (o.atom, o.conditional) {
+            (None, _) => {}
+            (Some(_), false) => base += 1 << i,
+            (Some(atom), true) => terms.push(l([
+                a("if"),
+                unfired_test(&atom),
+                a("0"),
+                a((1usize << i).to_string()),
+            ])),
+        }
+    }
+    match (base, terms.len()) {
+        (b, 0) => a(b.to_string()),
+        (0, 1) => terms.pop().unwrap(),
+        (b, _) => {
+            let mut items = vec![a("+"), a(b.to_string())];
+            items.extend(terms);
+            Sexp::L(items)
+        }
+    }
 }
 
 /// Assemble a top-level fn definition from glue statements.
@@ -646,6 +659,40 @@ mod tests {
             .into_iter()
             .next()
             .unwrap()
+    }
+
+    #[test]
+    fn wide_level_results() {
+        let mut vm = Engine::new_base();
+        for (lo, hi) in [(SIG_BITS - 1, SIG_BITS), (0, 128), (254, 255)] {
+            let absent = OutletVal {
+                atom: None,
+                conditional: false,
+            };
+            let mut outlets = vec![absent; hi + 1];
+            let patterns = [lo, hi].map(|i| {
+                outlets[i] = OutletVal {
+                    atom: Some(Atom::Var(out(0, i))),
+                    conditional: true,
+                };
+                let mut pattern = node::Conns::unconnected(outlets.len()).unwrap();
+                pattern.set(i, true).unwrap();
+                pattern
+            });
+            let expr = level_result_sexp(&outlets, &patterns);
+            let first = var_name(&out(0, lo));
+            let last = var_name(&out(0, hi));
+            vm.run(format!("(define (select-{hi} {first} {last}) {expr})"))
+                .unwrap();
+            for (x, y, expected) in [("7", UNFIRED, "(0 7)"), (UNFIRED, "42", "(1 42)")] {
+                let check = format!("(equal? (select-{hi} {x} {y}) '{expected})");
+                assert_eq!(
+                    vm.run(check.clone()).unwrap().last(),
+                    Some(&SteelVal::BoolV(true)),
+                    "{check}"
+                );
+            }
+        }
     }
 
     /// A linear chain. A constant feeds a doubler, returning the result.

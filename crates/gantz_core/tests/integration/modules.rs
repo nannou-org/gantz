@@ -2,26 +2,15 @@
 //! emission from `Node::required_modules` declarations and evaluation against
 //! the modules registered by `vm::new_engine`.
 
+use crate::common::{DebugNode, no_lookup, node_push};
 use gantz_core::{
     Edge,
     compile::{Config, ModuleError, SourceMap, entry_fn_name, push_pull_entrypoints},
-    node::{self, ExprCtx, ExprResult, MetaCtx, Node, RegCtx, WithPushEval},
+    node::{self, ExprCtx, ExprResult, MetaCtx, Node, RegCtx},
     steel::steel_vm::{builtin::BuiltInModule, register_fn::RegisterFn},
     vm::SteelModule,
 };
-use std::fmt::Debug;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-trait DebugNode: Debug + Node {}
-impl<T> DebugNode for T where T: Debug + Node {}
-
-fn no_lookup(_: &gantz_ca::ContentAddr) -> Option<&'static dyn Node> {
-    None
-}
-
-fn node_push() -> node::Push<node::Expr> {
-    node::expr("'()").unwrap().with_push_eval()
-}
 
 /// An expr node declaring a dependency on the named Steel modules.
 #[derive(Debug)]

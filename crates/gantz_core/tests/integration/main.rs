@@ -1,6 +1,7 @@
 //! The gantz_core integration tests. They build as one binary, so the
 //! dependency graph links once. Add new test files as modules here.
 
+mod common;
 mod config;
 mod diagnostics;
 mod fn_apply;

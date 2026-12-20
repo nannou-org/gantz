@@ -1,24 +1,12 @@
 //! Integration tests for `node::rust`. It writes Node expressions as Rust fns.
 
+use crate::common::{DebugNode, no_lookup, node_push};
 use gantz_core::{
     Edge, ROOT_STATE,
     compile::{entry_fn_name, entrypoint, push_pull_entrypoints},
-    node::{self, Node, WithPushEval},
+    node::{self, Node},
 };
-use std::fmt::Debug;
 use steel::{SteelVal, steel_vm::engine::Engine};
-
-trait DebugNode: Debug + Node {}
-impl<T> DebugNode for T where T: Debug + Node {}
-
-fn no_lookup(_: &gantz_ca::ContentAddr) -> Option<&'static dyn Node> {
-    None
-}
-
-/// Simple node for pushing evaluation through the graph.
-fn node_push() -> node::Push<node::Expr> {
-    node::expr("'()").unwrap().with_push_eval()
-}
 
 /// A Rust fn that adds two integer values.
 fn rust_add(a: SteelVal, b: SteelVal) -> SteelVal {

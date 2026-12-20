@@ -1,44 +1,14 @@
 //! Tests related to the nesting of graphs.
 
+use crate::common::{
+    DebugNode, Nested, no_lookup, node_begin_assert_eq, node_int, node_number, node_push,
+};
 use gantz_core::{
     Edge, ROOT_STATE,
     compile::{entry_fn_name, entrypoint, push_pull_entrypoints, push_source},
     node::{self, Node, WithPushEval},
 };
-use std::fmt::Debug;
 use steel::{SteelVal, steel_vm::engine::Engine};
-
-fn node_push() -> node::Push<node::Expr> {
-    node::expr("'()").unwrap().with_push_eval()
-}
-
-fn node_int(i: i32) -> node::Expr {
-    node::expr(format!("(begin $push {})", i)).unwrap()
-}
-
-fn node_assert_eq() -> node::Expr {
-    node::expr("(begin (assert! (equal? $l $r)))").unwrap()
-}
-
-fn node_number() -> node::Expr {
-    node::expr(
-        "
-        (let ((x $x))
-          (set! state (if (number? x) x state))
-          state)
-    ",
-    )
-    .unwrap()
-}
-
-trait DebugNode: Debug + Node {}
-impl<T> DebugNode for T where T: Debug + Node {}
-
-type Nested = node::graph::Graph<Box<dyn DebugNode>>;
-
-fn no_lookup(_: &gantz_ca::ContentAddr) -> Option<&'static dyn Node> {
-    None
-}
 
 // A simple test for nested graph support where the nested graph is stateful.
 //
@@ -206,7 +176,7 @@ fn test_graph_nested_non_sequential_inlets() {
     let three = gb.add_node(Box::new(node_int(3)) as Box<_>);
     let graph_a = gb.add_node(Box::new(ga) as Box<_>);
     let seven = gb.add_node(Box::new(node_int(7)) as Box<_>);
-    let assert_eq = gb.add_node(Box::new(node_assert_eq()) as Box<_>);
+    let assert_eq = gb.add_node(Box::new(node_begin_assert_eq()) as Box<_>);
 
     gb.add_edge(push, ten, Edge::from((0, 0)));
     gb.add_edge(push, three, Edge::from((0, 0)));

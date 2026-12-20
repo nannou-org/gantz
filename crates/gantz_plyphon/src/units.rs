@@ -34,6 +34,7 @@
 //! the table must.
 
 use crate::dsp::{BufferAccess, NodeRate};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// How one plyphon input of a wrapped unit is fed.
 ///
@@ -673,7 +674,7 @@ pub static UNITS: &[UnitDesc] = &[
         "SinOscFB",
         &[
             freq(220.0, "frequency"),
-            par("feedback", 0.0, 0.0, 3.14, "", "phase-feedback amount"),
+            par("feedback", 0.0, 0.0, PI, "", "phase-feedback amount"),
         ],
         &["feedback-sine signal"],
         "Sine oscillator with phase feedback",
@@ -1874,7 +1875,7 @@ pub static UNITS: &[UnitDesc] = &[
                 "phase",
                 0.0,
                 0.0,
-                6.2832,
+                TAU,
                 "",
                 "modulator phase offset in radians",
             ),
@@ -2181,12 +2182,12 @@ pub static UNITS: &[UnitDesc] = &[
         "PanB",
         &[
             sig("in", "signal to encode"),
-            par("azimuth", 0.0, -3.1416, 3.1416, "", "azimuth in radians"),
+            par("azimuth", 0.0, -PI, PI, "", "azimuth in radians"),
             par(
                 "elevation",
                 0.0,
-                -1.5708,
-                1.5708,
+                -FRAC_PI_2,
+                FRAC_PI_2,
                 "",
                 "elevation in radians",
             ),
@@ -2994,7 +2995,7 @@ pub static UNITS: &[UnitDesc] = &[
                 "wavetable in (a, b) format, mono, with power-of-two frames",
             ),
             freq(440.0, "frequency"),
-            par("phase", 0.0, 0.0, 6.2832, "", "phase offset in radians"),
+            par("phase", 0.0, 0.0, TAU, "", "phase offset in radians"),
         ],
         &["wavetable signal"],
         "Wavetable oscillator with linear interpolation",
@@ -3005,7 +3006,7 @@ pub static UNITS: &[UnitDesc] = &[
         &[
             buf("table", "one cycle of plain samples, mono, of any length"),
             freq(440.0, "frequency"),
-            par("phase", 0.0, 0.0, 6.2832, "", "phase offset in radians"),
+            par("phase", 0.0, 0.0, TAU, "", "phase offset in radians"),
         ],
         &["wavetable signal"],
         "Wavetable oscillator without interpolation, for a harder sound",

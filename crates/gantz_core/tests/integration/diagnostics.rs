@@ -1,25 +1,12 @@
 //! Tests extracting structured diagnostics from compile and runtime errors.
 
+use crate::common::{DebugNode, Nested, no_lookup, node_push};
 use gantz_core::{
     Edge,
     compile::push_pull_entrypoints,
     diagnostic::{self, Severity},
-    node::{self, Node, WithPushEval},
+    node,
 };
-use std::fmt::Debug;
-
-trait DebugNode: Debug + Node {}
-impl<T> DebugNode for T where T: Debug + Node {}
-
-type Nested = node::graph::Graph<Box<dyn DebugNode>>;
-
-fn no_lookup(_: &gantz_ca::ContentAddr) -> Option<&'static dyn Node> {
-    None
-}
-
-fn node_push() -> node::Push<node::Expr> {
-    node::expr("'()").unwrap().with_push_eval()
-}
 
 // An edge that references an out-of-range output index yields a compile
 // diagnostic. The diagnostic carries the offending node's full path and
