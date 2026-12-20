@@ -348,20 +348,48 @@ mod key {
     pub const FOCUSED_HEAD: &str = "focused-head";
     pub const STORE_META: &str = "store-meta";
 
+    const OBJECT: &str = "o/";
+    const BLOB: &str = "b/";
+    const SECTION: &str = "ns/";
+
     pub fn graph(ca: gantz_ca::GraphAddr) -> String {
-        format!("o/g/{ca}")
+        format!("{OBJECT}g/{ca}")
     }
 
     pub fn commit(ca: gantz_ca::CommitAddr) -> String {
-        format!("o/c/{ca}")
+        format!("{OBJECT}c/{ca}")
     }
 
     pub fn blob(section: &str, addr: &gantz_ca::ContentAddr) -> String {
-        format!("b/{section}/{addr}")
+        format!("{BLOB}{section}/{addr}")
     }
 
     pub fn section(id: &str) -> String {
-        format!("ns/{id}")
+        format!("{SECTION}{id}")
+    }
+
+    pub fn write_order(key: &str) -> u8 {
+        match key {
+            _ if key.starts_with(OBJECT) || key.starts_with(BLOB) => 0,
+            GRAPH_ADDRS | COMMIT_ADDRS | BLOB_MANIFEST => 1,
+            _ if key.starts_with(SECTION) => 2,
+            SECTION_INDEX => 3,
+            _ => 4,
+        }
+    }
+}
+
+/// Combine an unfinished batch with newer writes from [`BatchWriter`].
+/// A section edit can replace a pending write without repeating its index.
+/// Keep entries before their indices and session state after the registry.
+pub fn coalesce_writes(pending: &mut Vec<(String, String)>, batch: Vec<(String, String)>) {
+    if pending.is_empty() {
+        *pending = batch;
+    } else if !batch.is_empty() {
+        let newer: HashSet<_> = batch.iter().map(|(key, _)| key).collect();
+        pending.retain(|(key, _)| !newer.contains(key));
+        pending.extend(batch);
+        pending.sort_by_key(|(key, _)| key::write_order(key));
     }
 }
 

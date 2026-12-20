@@ -21,7 +21,6 @@ use bevy_gantz::{
 };
 use bevy_gantz_egui::GuiState;
 use gantz_store::Save;
-use std::collections::HashSet;
 
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::tasks::{IoTaskPool, Task, block_on};
@@ -126,13 +125,7 @@ impl Persister {
 /// Retry the unfinished suffix on the next batch, even if the batch is empty.
 /// A newer value for the same key supersedes any outstanding write.
 fn write_batch(store: &mut impl Save, pending: &mut Batch, batch: Batch) {
-    if pending.is_empty() {
-        *pending = batch;
-    } else {
-        let newer: HashSet<_> = batch.iter().map(|(key, _)| key).collect();
-        pending.retain(|(key, _)| !newer.contains(key));
-        pending.extend(batch);
-    }
+    gantz_store::coalesce_writes(pending, batch);
     for (i, (key, value)) in pending.iter().enumerate() {
         if let Err(e) = store.set_string(key, value) {
             error!("persist: {key}: {e}");
@@ -385,6 +378,42 @@ mod tests {
                 assert_eq!(store.lock().unwrap().written, first);
             }
         }
+    }
+
+    #[test]
+    fn an_edited_section_still_precedes_its_pending_index_and_agreement() {
+        use gantz_ca::{Datum, Key, Liveness, MergePolicy, Registry, Value};
+        let mut registry = Registry::default();
+        let mut persisted = gantz_store::PersistedRegistry::default();
+        let mut edit = |value| {
+            registry.set_section_value(
+                "foo",
+                MergePolicy::KeepExisting,
+                Liveness::Pinned,
+                Key::Name("test".parse().unwrap()),
+                Value::Datum(Datum::F64(value)),
+            );
+            let mut writer = gantz_store::BatchWriter::default();
+            gantz_store::save_registry_incremental(&mut writer, &registry, &mut persisted);
+            writer.take()
+        };
+        let mut first = edit(1.0);
+        let mut expected = edit(2.0);
+        assert_eq!(first.len(), 2);
+        assert_eq!(expected.len(), 1);
+        first.push(("vault-synced".into(), "agreement".into()));
+        let mut store = FailOnce {
+            key: Some(first[0].0.clone()),
+            written: Batch::new(),
+        };
+        let mut pending = Batch::new();
+        write_batch(&mut store, &mut pending, first.clone());
+        store.key = Some(first[0].0.clone());
+        write_batch(&mut store, &mut pending, expected.clone());
+        assert!(store.written.is_empty());
+        write_batch(&mut store, &mut pending, Batch::new());
+        expected.extend(first.into_iter().skip(1));
+        assert_eq!(store.written, expected);
     }
 
     #[test]
