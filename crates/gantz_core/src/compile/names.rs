@@ -345,7 +345,7 @@ mod tests {
             "%graph-state",
             "%lvl-s-3",
             "%lvl-r-3",
-            "%gantz-sig",
+            "%gantz-sig-0",
             "%vals-node-0-o0",
             "'%gantz-unfired",
             // Malformed variants of real prefixes.
