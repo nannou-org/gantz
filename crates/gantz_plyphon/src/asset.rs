@@ -171,6 +171,9 @@ impl AudioAsset {
         if num_channels == 0 {
             return Err(DecodeError::Malformed("zero channels"));
         }
+        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return Err(DecodeError::Malformed("invalid sample rate"));
+        }
         if !sample_bytes.len().is_multiple_of(num_channels) {
             return Err(DecodeError::Malformed("partial frame"));
         }
@@ -266,6 +269,18 @@ mod tests {
             assert_eq!(
                 AudioAsset::decode(&bytes),
                 Err(DecodeError::Malformed("sample count mismatch")),
+            );
+        }
+    }
+
+    #[test]
+    fn decode_requires_a_finite_positive_sample_rate() {
+        let mut bytes = asset().encode();
+        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            bytes[5..13].copy_from_slice(&rate.to_le_bytes());
+            assert_eq!(
+                AudioAsset::decode(&bytes),
+                Err(DecodeError::Malformed("invalid sample rate")),
             );
         }
     }
