@@ -34,10 +34,8 @@ pub use status::{MeterLevel, StatusAction, StatusIcon, StatusItem, StatusStyle};
 pub use tiles::{NodeViewPane, Pane};
 use tiles::{
     add_graph_pane, add_node_view_pane, apply_reveal, capture_fixed_sizes, create_tree,
-    ext_pane_entries, impose_fixed_sizes, impose_min_sizes, migrate_node_view_paths,
-    pane_is_hideable, pane_is_poppable, pane_is_visible, pane_label, pane_min_size, pane_title,
-    reveal_pane, set_pane_visible, set_tile_visibility, simplify_tree, sync_ext_panes,
-    sync_singleton_pane,
+    ext_pane_entries, impose_fixed_sizes, impose_min_sizes, migrate_node_view_paths, reveal_pane,
+    set_tile_visibility, simplify_tree, sync_ext_panes, sync_singleton_pane,
 };
 pub use windowing::{close_windowed_pane, pane_key, redock_windowed_pane};
 use windowing::{
@@ -751,7 +749,7 @@ impl<'a> Gantz<'a> {
         for action in actions {
             match action {
                 chrome::PaneAction::Hide(pane) => {
-                    set_pane_visible(&mut state.view_toggles, &pane, false);
+                    pane.set_enabled(&mut state.view_toggles, false);
                 }
                 chrome::PaneAction::PopOut(tile_id, pane) => {
                     let view = &mut state.view_toggles;
@@ -847,10 +845,7 @@ impl<'a> Gantz<'a> {
         // Reconcile the windowed set. A singleton whose toggle was turned back
         // on re-docks, so drop it here. Node views stay windowed until their
         // window is closed.
-        windowed.retain(|p| {
-            matches!(p, Pane::Graph(_) | Pane::NodeView(_))
-                || !pane_is_visible(&state.view_toggles, p)
-        });
+        windowed.retain(|pane| pane.is_transient() || !pane.is_enabled(&state.view_toggles));
 
         // Redock and close intents queued by a native host between frames.
         // Its OS-window buttons call `redock_windowed_pane` and
@@ -867,9 +862,9 @@ impl<'a> Gantz<'a> {
                     Pane::VmPerf => capture_head,
                     _ => response.focused_head,
                 };
-                let title = pane_title(&self, &*access, &state.graphs, title_head, pane);
+                let title = pane.title(&self, &*access, &state.graphs, title_head);
                 let mut open = true;
-                let min = pane_min_size(pane);
+                let min = pane.min_size();
                 egui::Window::new(title)
                     .id(egui::Id::new(("gantz-windowed-pane", pane_key(pane))))
                     .min_size(min)
@@ -905,7 +900,7 @@ impl<'a> Gantz<'a> {
         for pane in close {
             let key = pane_key(&pane);
             windowed.retain(|p| pane_key(p) != key);
-            if !matches!(pane, Pane::Graph(_) | Pane::NodeView(_)) {
+            if !pane.is_transient() {
                 redock_pane(&mut state.view_toggles, &mut tree, pane);
             }
         }
@@ -915,7 +910,7 @@ impl<'a> Gantz<'a> {
             .iter()
             .map(|pane| WindowedPane {
                 pane: pane.clone(),
-                title: pane_title(&self, &*access, &state.graphs, response.focused_head, pane),
+                title: pane.title(&self, &*access, &state.graphs, response.focused_head),
             })
             .collect();
 
@@ -1009,7 +1004,8 @@ where
 {
     fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {
         let cx = &self.cx;
-        pane_title(cx.gantz, cx.access, &cx.state.graphs, cx.focused_head, pane).into()
+        pane.title(cx.gantz, cx.access, &cx.state.graphs, cx.focused_head)
+            .into()
     }
 
     fn on_tab_button(
@@ -1021,19 +1017,17 @@ where
         // Right-click a tab for pane actions. Hideable panes offer hide. Any
         // pane but the graph scene offers pop out into a window.
         let pane = match tiles.get(tile_id) {
-            Some(egui_tiles::Tile::Pane(pane))
-                if pane_is_hideable(pane) || pane_is_poppable(pane) =>
-            {
+            Some(egui_tiles::Tile::Pane(pane)) if pane.is_hideable() || pane.is_poppable() => {
                 pane.clone()
             }
             _ => return button_response,
         };
         button_response.context_menu(|ui| {
-            if pane_is_hideable(&pane) && ui.button("hide").clicked() {
-                set_pane_visible(&mut self.cx.state.view_toggles, &pane, false);
+            if pane.is_hideable() && ui.button("hide").clicked() {
+                pane.set_enabled(&mut self.cx.state.view_toggles, false);
                 ui.close();
             }
-            if pane_is_poppable(&pane) && ui.button("pop out to window").clicked() {
+            if pane.is_poppable() && ui.button("pop out to window").clicked() {
                 detach_pane(
                     &mut self.cx.state.view_toggles,
                     self.windowed,
@@ -1052,20 +1046,7 @@ where
         tiles: &egui_tiles::Tiles<Pane>,
         tile_id: egui_tiles::TileId,
     ) -> bool {
-        // The tray panes and detached node views get a close button. The rest
-        // are toggled via the Panes settings or the tab right-click menu.
-        matches!(
-            tiles.get_pane(&tile_id),
-            Some(
-                Pane::Logs
-                    | Pane::Steel
-                    | Pane::GuiPreview
-                    | Pane::GuiTree
-                    | Pane::Timeline
-                    | Pane::Graph(_)
-                    | Pane::NodeView(_)
-            )
-        )
+        tiles.get_pane(&tile_id).is_some_and(Pane::is_closable)
     }
 
     fn on_tab_close(
@@ -1074,13 +1055,11 @@ where
         tile_id: egui_tiles::TileId,
     ) -> bool {
         match tiles.get_pane(&tile_id) {
-            // Node views are user-created tiles. Closing removes them entirely.
-            Some(Pane::Graph(_) | Pane::NodeView(_)) => true,
+            Some(pane) if pane.is_transient() => true,
             // Hide other panes via their toggle so they can be reopened, rather
             // than letting egui_tiles remove the tile from the tree.
             Some(pane) => {
-                let pane = pane.clone();
-                set_pane_visible(&mut self.cx.state.view_toggles, &pane, false);
+                pane.set_enabled(&mut self.cx.state.view_toggles, false);
                 false
             }
             None => false,
@@ -1117,7 +1096,7 @@ where
         let (title, sub) = match tiles.get_pane(&tile_id) {
             Some(pane) => {
                 let cx = &self.cx;
-                pane_label(cx.gantz, cx.access, &cx.state.graphs, cx.focused_head, pane)
+                pane.label(cx.gantz, cx.access, &cx.state.graphs, cx.focused_head)
             }
             None => (
                 self.tab_title_for_tile(tiles, tile_id).text().to_string(),
@@ -1203,12 +1182,10 @@ where
             false => egui::UiBuilder::new().invisible(),
         };
         ui.scope_builder(actions, |ui| {
-            if pane_is_hideable(pane)
-                && chrome::icon_button(ui, chrome::Icon::Hide, "hide").clicked()
-            {
+            if pane.is_hideable() && chrome::icon_button(ui, chrome::Icon::Hide, "hide").clicked() {
                 self.actions.push(chrome::PaneAction::Hide(pane.clone()));
             }
-            if pane_is_poppable(pane)
+            if pane.is_poppable()
                 && chrome::icon_button(ui, chrome::Icon::PopOut, "pop out to a window").clicked()
             {
                 self.actions

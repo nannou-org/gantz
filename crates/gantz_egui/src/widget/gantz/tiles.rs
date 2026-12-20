@@ -128,67 +128,187 @@ fn node_view_title(pane: &NodeViewPane) -> String {
     s
 }
 
-/// The display title for a pane, shared by floating windows and the
-/// `windowed_panes` report. Panes tied to the focused head follow it with the
-/// head, for example `steel · main`. See [`pane_label`].
-pub(super) fn pane_title<Access>(
-    gantz: &Gantz<'_>,
-    access: &Access,
-    graphs: &GraphPlacement,
-    focused_head: usize,
-    pane: &Pane,
-) -> String
-where
-    Access: HeadAccess,
-{
-    match pane_label(gantz, access, graphs, focused_head, pane) {
-        (title, Some(sub)) => format!("{title} · {sub}"),
-        (title, None) => title,
+impl Pane {
+    pub(super) fn key(&self) -> String {
+        match self {
+            Self::Ext(key) => format!("ext:{key}"),
+            Self::GraphConfig => "graph-config".to_string(),
+            Self::GraphScene => "graph-scene".to_string(),
+            Self::Graph(id) => format!("graph-pane:{id}"),
+            Self::Graphs => "graphs".to_string(),
+            Self::GuiPreview => "gui-preview".to_string(),
+            Self::GuiTree => "gui-tree".to_string(),
+            Self::Timeline => "timeline".to_string(),
+            Self::GuiPerf => "gui-perf".to_string(),
+            Self::History => "history".to_string(),
+            Self::Logs => "logs".to_string(),
+            Self::NodeInspector => "node-inspector".to_string(),
+            Self::Settings => "settings".to_string(),
+            Self::Steel => "steel".to_string(),
+            Self::VmPerf => "vm-perf".to_string(),
+            Self::NodeView(p) => {
+                use std::fmt::Write;
+                let mut s = format!("node-view:{}", p.head);
+                for seg in &p.path {
+                    let _ = write!(s, ":{seg}");
+                }
+                s
+            }
+        }
     }
-}
 
-/// A pane's title, and the focused head's name for a pane tied to it. A tab
-/// shows the head as quieter text after the title. A graph pane's title is
-/// its graph's name.
-pub(super) fn pane_label<Access>(
-    gantz: &Gantz<'_>,
-    access: &Access,
-    graphs: &GraphPlacement,
-    focused_head: usize,
-    pane: &Pane,
-) -> (String, Option<String>)
-where
-    Access: HeadAccess,
-{
-    let head = access.heads().get(focused_head).map(|h| h.to_string());
-    let with_head = |label: &str| (label.to_string(), head.clone());
-    let plain = |label: &str| (label.to_string(), None);
-    match pane {
-        Pane::Ext(key) => match gantz.ext_panes.iter().find(|p| p.key() == *key) {
-            Some(p) => with_head(&p.title().to_lowercase()),
-            None => plain(key),
-        },
-        Pane::GraphConfig => with_head("graph"),
-        Pane::GraphScene => plain("scene"),
-        Pane::Graph(id) => match graphs.panes.get(id) {
-            Some(head) => plain(&head.to_string()),
-            None => plain("graph"),
-        },
-        Pane::Graphs => plain("graphs"),
-        Pane::GuiPerf => plain("gui perf"),
-        Pane::History => plain("history"),
-        Pane::Settings => plain("settings"),
-        Pane::Logs => match gantz.log_source {
-            None => ("logs".to_string(), Some("no source".to_string())),
-            Some(_) => plain("logs"),
-        },
-        Pane::NodeInspector => with_head("inspector"),
-        Pane::NodeView(p) => plain(&node_view_title(p)),
-        Pane::Steel => with_head("steel"),
-        Pane::GuiPreview => with_head("gui preview"),
-        Pane::GuiTree => with_head("gui tree"),
-        Pane::Timeline => with_head("timeline"),
-        Pane::VmPerf => with_head("vm perf"),
+    /// The display title for a pane, shared by floating windows and the
+    /// `windowed_panes` report. Panes tied to the focused head follow it with the
+    /// head, for example `steel · main`. See [`Self::label`].
+    pub(super) fn title<Access>(
+        &self,
+        gantz: &Gantz<'_>,
+        access: &Access,
+        graphs: &GraphPlacement,
+        focused_head: usize,
+    ) -> String
+    where
+        Access: HeadAccess,
+    {
+        match self.label(gantz, access, graphs, focused_head) {
+            (title, Some(sub)) => format!("{title} · {sub}"),
+            (title, None) => title,
+        }
+    }
+
+    /// A pane's title, and the focused head's name for a pane tied to it. A tab
+    /// shows the head as quieter text after the title. A graph pane's title is
+    /// its graph's name.
+    pub(super) fn label<Access>(
+        &self,
+        gantz: &Gantz<'_>,
+        access: &Access,
+        graphs: &GraphPlacement,
+        focused_head: usize,
+    ) -> (String, Option<String>)
+    where
+        Access: HeadAccess,
+    {
+        let head = access.heads().get(focused_head).map(|h| h.to_string());
+        let with_head = |label: &str| (label.to_string(), head.clone());
+        let plain = |label: &str| (label.to_string(), None);
+        match self {
+            Self::Ext(key) => match gantz.ext_panes.iter().find(|p| p.key() == *key) {
+                Some(p) => with_head(&p.title().to_lowercase()),
+                None => plain(key),
+            },
+            Self::GraphConfig => with_head("graph"),
+            Self::GraphScene => plain("scene"),
+            Self::Graph(id) => match graphs.panes.get(id) {
+                Some(head) => plain(&head.to_string()),
+                None => plain("graph"),
+            },
+            Self::Graphs => plain("graphs"),
+            Self::GuiPerf => plain("gui perf"),
+            Self::History => plain("history"),
+            Self::Settings => plain("settings"),
+            Self::Logs => match gantz.log_source {
+                None => ("logs".to_string(), Some("no source".to_string())),
+                Some(_) => plain("logs"),
+            },
+            Self::NodeInspector => with_head("inspector"),
+            Self::NodeView(p) => plain(&node_view_title(p)),
+            Self::Steel => with_head("steel"),
+            Self::GuiPreview => with_head("gui preview"),
+            Self::GuiTree => with_head("gui tree"),
+            Self::Timeline => with_head("timeline"),
+            Self::VmPerf => with_head("vm perf"),
+        }
+    }
+
+    /// The minimum visible size in points.
+    pub(super) fn min_size(&self) -> egui::Vec2 {
+        match self {
+            Self::Logs => egui::vec2(LOG_MIN_WIDTH, DEFAULT_PANE_MIN_SIZE),
+            Self::GraphScene => egui::vec2(200.0, 150.0),
+            Self::Graph(_) => egui::vec2(160.0, 120.0),
+            _ => egui::Vec2::splat(DEFAULT_PANE_MIN_SIZE),
+        }
+    }
+
+    /// Closing or popping out a transient pane removes its tile.
+    pub(super) fn is_transient(&self) -> bool {
+        matches!(self, Self::Graph(_) | Self::NodeView(_))
+    }
+
+    pub(super) fn is_poppable(&self) -> bool {
+        !matches!(self, Self::GraphScene)
+    }
+
+    pub(super) fn is_hideable(&self) -> bool {
+        self.is_poppable() && !self.is_transient()
+    }
+
+    pub(super) fn is_closable(&self) -> bool {
+        self.is_poppable() && !self.in_sidebar() && !matches!(self, Self::Ext(_))
+    }
+
+    /// Whether closing the sidebar also hides this pane.
+    fn in_sidebar(&self) -> bool {
+        matches!(
+            self,
+            Self::Settings
+                | Self::GraphConfig
+                | Self::Graphs
+                | Self::GuiPerf
+                | Self::History
+                | Self::NodeInspector
+                | Self::VmPerf
+        )
+    }
+
+    /// Set the visibility toggle if the pane has one.
+    pub(super) fn set_enabled(&self, view: &mut ViewToggles, visible: bool) {
+        match self {
+            Self::Ext(key) => {
+                view.ext.insert(key.clone(), visible);
+            }
+            Self::Graphs => view.graphs = visible,
+            Self::History => view.history = visible,
+            Self::Settings => view.settings = visible,
+            Self::GraphConfig => view.graph_config = visible,
+            Self::NodeInspector => view.node_inspector = visible,
+            Self::VmPerf => view.perf_vm = visible,
+            Self::GuiPerf => view.perf_gui = visible,
+            Self::Logs => view.logs = visible,
+            Self::Steel => view.steel = visible,
+            Self::GuiPreview => view.gui_preview = visible,
+            Self::GuiTree => view.gui_tree = visible,
+            Self::Timeline => view.timeline = visible,
+            Self::GraphScene | Self::Graph(_) | Self::NodeView(_) => {}
+        }
+    }
+
+    /// Windowed panes re-dock when enabled, even while the sidebar is closed.
+    pub(super) fn is_enabled(&self, view: &ViewToggles) -> bool {
+        match self {
+            Self::Ext(key) => view.ext.get(key).copied().unwrap_or(false),
+            Self::Graphs => view.graphs,
+            Self::History => view.history,
+            Self::Settings => view.settings,
+            Self::GraphConfig => view.graph_config,
+            Self::NodeInspector => view.node_inspector,
+            Self::VmPerf => view.perf_vm,
+            Self::GuiPerf => view.perf_gui,
+            Self::Logs => view.logs,
+            Self::Steel => view.steel,
+            Self::GuiPreview => view.gui_preview,
+            Self::GuiTree => view.gui_tree,
+            Self::Timeline => view.timeline,
+            Self::GraphScene | Self::Graph(_) | Self::NodeView(_) => true,
+        }
+    }
+
+    fn tile_visible(&self, view: &ViewToggles) -> bool {
+        if !self.is_hideable() {
+            return true;
+        }
+        !view.patch_only && (view.sidebar_open || !self.in_sidebar()) && self.is_enabled(view)
     }
 }
 
@@ -501,16 +621,6 @@ const LOG_MIN_WIDTH: f32 = 200.0;
 /// for.
 const REVEAL_ID: &str = "gantz-reveal-pane";
 
-/// The minimum visible size of `pane`, in points.
-pub(super) fn pane_min_size(pane: &Pane) -> egui::Vec2 {
-    match pane {
-        Pane::Logs => egui::vec2(LOG_MIN_WIDTH, DEFAULT_PANE_MIN_SIZE),
-        Pane::GraphScene => egui::vec2(200.0, 150.0),
-        Pane::Graph(_) => egui::vec2(160.0, 120.0),
-        _ => egui::Vec2::splat(DEFAULT_PANE_MIN_SIZE),
-    }
-}
-
 /// A child of a Linear container that keeps its size in points as the window
 /// resizes, such as the sidebar or the tray. The child that holds the graph
 /// scene takes the change.
@@ -731,7 +841,7 @@ fn min_extent(
     };
     match tile {
         egui_tiles::Tile::Pane(pane) => {
-            let min = pane_min_size(pane);
+            let min = pane.min_size();
             match dir {
                 egui_tiles::LinearDir::Horizontal => min.x,
                 egui_tiles::LinearDir::Vertical => min.y,
@@ -909,92 +1019,12 @@ pub(super) fn ext_pane_entries(gantz: &Gantz) -> Vec<widget::ExtPaneEntry> {
         .collect()
 }
 
-/// Whether a tab's pane can be hidden via its right-click menu. The main graph
-/// scene is not hideable. Node views are closed and removed, not hidden.
-pub(super) fn pane_is_hideable(pane: &Pane) -> bool {
-    !matches!(pane, Pane::GraphScene | Pane::Graph(_) | Pane::NodeView(_))
-}
-
-/// Set a pane's visibility toggle. No-op for panes without one.
-pub(super) fn set_pane_visible(view: &mut ViewToggles, pane: &Pane, visible: bool) {
-    match pane {
-        Pane::Ext(key) => {
-            view.ext.insert(key.clone(), visible);
-        }
-        Pane::Graphs => view.graphs = visible,
-        Pane::History => view.history = visible,
-        Pane::Settings => view.settings = visible,
-        Pane::GraphConfig => view.graph_config = visible,
-        Pane::NodeInspector => view.node_inspector = visible,
-        Pane::VmPerf => view.perf_vm = visible,
-        Pane::GuiPerf => view.perf_gui = visible,
-        Pane::Logs => view.logs = visible,
-        Pane::Steel => view.steel = visible,
-        Pane::GuiPreview => view.gui_preview = visible,
-        Pane::GuiTree => view.gui_tree = visible,
-        Pane::Timeline => view.timeline = visible,
-        // No visibility toggle. The scene is always visible and node views
-        // are closable.
-        Pane::GraphScene | Pane::Graph(_) | Pane::NodeView(_) => {}
-    }
-}
-
-/// Whether a pane's visibility toggle is currently on. Panes without a toggle
-/// are always considered visible.
-pub(super) fn pane_is_visible(view: &ViewToggles, pane: &Pane) -> bool {
-    match pane {
-        Pane::Ext(key) => view.ext.get(key).copied().unwrap_or(false),
-        Pane::Graphs => view.graphs,
-        Pane::History => view.history,
-        Pane::Settings => view.settings,
-        Pane::GraphConfig => view.graph_config,
-        Pane::NodeInspector => view.node_inspector,
-        Pane::VmPerf => view.perf_vm,
-        Pane::GuiPerf => view.perf_gui,
-        Pane::Logs => view.logs,
-        Pane::Steel => view.steel,
-        Pane::GuiPreview => view.gui_preview,
-        Pane::GuiTree => view.gui_tree,
-        Pane::Timeline => view.timeline,
-        Pane::GraphScene | Pane::Graph(_) | Pane::NodeView(_) => true,
-    }
-}
-
-/// Whether a pane may be popped out into a window. Every pane but the graph
-/// scene qualifies, since it hosts the inner graph tile tree.
-pub(super) fn pane_is_poppable(pane: &Pane) -> bool {
-    !matches!(pane, Pane::GraphScene)
-}
-
 /// Ensure the view toggles match the pane visibility.
 pub(super) fn set_tile_visibility(tree: &mut egui_tiles::Tree<Pane>, view: &ViewToggles) {
     let ids: Vec<_> = tree.tiles.tile_ids().collect();
-    // Patch-only hides every pane that has a toggle.
-    let tools = !view.patch_only;
-    let open = tools && view.sidebar_open;
-    // Sidebar panes are gated by both the sidebar being open and their
-    // individual toggle. The tray panes are independent of the sidebar.
-    for &id in &ids {
+    for id in ids {
         if let Some(pane) = tree.tiles.get_pane(&id) {
-            let visible = match pane {
-                Pane::GraphScene => continue,
-                Pane::Ext(key) => tools && view.ext.get(key).copied().unwrap_or(false),
-                Pane::Settings => open && view.settings,
-                Pane::GraphConfig => open && view.graph_config,
-                Pane::Graphs => open && view.graphs,
-                Pane::GuiPerf => open && view.perf_gui,
-                Pane::History => open && view.history,
-                Pane::NodeInspector => open && view.node_inspector,
-                Pane::VmPerf => open && view.perf_vm,
-                Pane::Logs => tools && view.logs,
-                Pane::Steel => tools && view.steel,
-                Pane::GuiPreview => tools && view.gui_preview,
-                Pane::GuiTree => tools && view.gui_tree,
-                Pane::Timeline => tools && view.timeline,
-                // Always visible. A node view is removed by closing, not hiding.
-                Pane::Graph(_) | Pane::NodeView(_) => true,
-            };
-            tree.set_visible(id, visible);
+            tree.set_visible(id, pane.tile_visible(view));
         }
     }
     if let Some(root) = tree.root() {
@@ -1022,10 +1052,10 @@ fn set_container_visibility(tree: &mut egui_tiles::Tree<Pane>, id: egui_tiles::T
 /// ends, and the sidebar opens for a pane that lives in it.
 pub(super) fn reveal_pane(ctx: &egui::Context, view: &mut ViewToggles, pane: Pane) {
     view.patch_only = false;
-    if pane_in_sidebar(&pane) {
+    if pane.in_sidebar() {
         view.sidebar_open = true;
     }
-    set_pane_visible(view, &pane, true);
+    pane.set_enabled(view, true);
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(REVEAL_ID), pane));
 }
 
@@ -1044,23 +1074,49 @@ pub(super) fn apply_reveal(ctx: &egui::Context, tree: &mut egui_tiles::Tree<Pane
     }
 }
 
-/// Whether `pane` lives in the sidebar, which hides as a whole.
-fn pane_in_sidebar(pane: &Pane) -> bool {
-    matches!(
-        pane,
-        Pane::Settings
-            | Pane::GraphConfig
-            | Pane::Graphs
-            | Pane::GuiPerf
-            | Pane::History
-            | Pane::NodeInspector
-            | Pane::VmPerf
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_toggles_control_tiles_and_respect_the_sidebar() {
+        let sidebar = [
+            Pane::Graphs,
+            Pane::History,
+            Pane::Settings,
+            Pane::GraphConfig,
+            Pane::NodeInspector,
+            Pane::VmPerf,
+            Pane::GuiPerf,
+        ];
+        let tray = [
+            Pane::Logs,
+            Pane::Steel,
+            Pane::GuiPreview,
+            Pane::GuiTree,
+            Pane::Timeline,
+            Pane::Ext("scope".into()),
+        ];
+        let mut view = ViewToggles::default();
+        for pane in sidebar.iter().chain(&tray) {
+            assert!(pane.is_hideable());
+            assert!(pane.is_poppable());
+            pane.set_enabled(&mut view, false);
+            assert!(!pane.is_enabled(&view), "{pane:?}");
+            pane.set_enabled(&mut view, true);
+            assert!(pane.is_enabled(&view), "{pane:?}");
+            assert_eq!(pane.tile_visible(&view), tray.contains(pane), "{pane:?}");
+        }
+        view.sidebar_open = true;
+        assert!(sidebar.iter().all(|pane| pane.tile_visible(&view)));
+        view.patch_only = true;
+        assert!(
+            sidebar
+                .iter()
+                .chain(&tray)
+                .all(|pane| !pane.tile_visible(&view))
+        );
+    }
 
     #[test]
     fn patch_only_hides_every_toggled_pane() {
@@ -1073,6 +1129,8 @@ mod tests {
             .graphs
             .open_pane(gantz_ca::Head::Branch("pane".parse().unwrap()));
         add_graph_pane(&mut tree, id);
+        let node = node_view("main", &[1]);
+        insert_tray_pane(&mut tree, node.clone());
         set_tile_visibility(&mut tree, &state.view_toggles);
         let visible = |pane: &Pane| {
             let id = tree.tiles.find_pane(pane).unwrap();
@@ -1080,6 +1138,7 @@ mod tests {
         };
         assert!(visible(&Pane::GraphScene));
         assert!(visible(&Pane::Graph(id)));
+        assert!(visible(&node));
         assert!(!visible(&Pane::Graphs));
         assert!(!visible(&Pane::Logs));
         // Ending patch-only brings the toggled panes back.
@@ -1196,7 +1255,7 @@ mod tests {
             let mut state = GantzState::new();
             state.tray_height = 200.0;
             insert_tray_pane(&mut tree, pane.clone());
-            set_pane_visible(&mut state.view_toggles, &pane, true);
+            pane.set_enabled(&mut state.view_toggles, true);
             set_tile_visibility(&mut tree, &state.view_toggles);
 
             let tray = tray_split(&tree).unwrap();
