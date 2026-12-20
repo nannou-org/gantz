@@ -189,7 +189,7 @@ impl Vault {
         let (mut registry, unreadable) = gantz_store::load_registry(&dir.store);
         let meta =
             gantz_store::writable_meta(&dir.store, &unreadable).map_err(|e| refused(path, e))?;
-        let unread = unreadable.graphs.len() + unreadable.commits.len() + unreadable.sections.len();
+        let unread = unreadable.entry_count();
         if unread > 0 {
             warn!("{unread} stored entries cannot be read. They stay as they are.");
         }

@@ -4,8 +4,8 @@
 //! systems serialize the current state into a `(key, value)` batch on the main
 //! thread and hand it to a [`Persister`]. On native a background [`IoTaskPool`]
 //! worker does the fsync'd writes off the render thread. On wasm they are
-//! written inline with no threads and no fsync. On exit the worker is flushed
-//! and joined so nothing is lost.
+//! written inline. Both writers keep unfinished writes for the next batch.
+//! On native exit the app drains and joins the worker.
 //!
 //! This is self-contained by design, so it can later lift into a reusable
 //! persistence crate for downstream gantz apps.
@@ -20,9 +20,12 @@ use bevy_gantz::{
     debounced_input::{DebouncedEvent, DebouncedInputEvent, DebouncedInputPlugin},
 };
 use bevy_gantz_egui::GuiState;
+use gantz_store::Save;
 
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::tasks::{IoTaskPool, Task, block_on};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
 
 /// Registers off-thread, debounced persistence of the app's state.
 ///
@@ -31,8 +34,7 @@ use bevy::tasks::{IoTaskPool, Task, block_on};
 /// app.
 pub struct PersistPlugin;
 
-/// The registry content already in the store. See
-/// [`gantz_store::PersistedRegistry`].
+/// The registry content already stored or handed to the writer.
 #[derive(Default, Deref, DerefMut, Resource)]
 pub struct Persisted(pub gantz_store::PersistedRegistry);
 
@@ -73,6 +75,8 @@ impl Plugin for PersistPlugin {
     }
 }
 
+type Batch = Vec<(String, String)>;
+
 /// Hands persistence batches to a background writer on native, or writes
 /// them inline on the main thread on wasm.
 ///
@@ -81,35 +85,27 @@ impl Plugin for PersistPlugin {
 #[derive(Resource)]
 struct Persister {
     #[cfg(not(target_arch = "wasm32"))]
-    tx: async_channel::Sender<Vec<(String, String)>>,
+    tx: async_channel::Sender<Batch>,
     #[cfg(not(target_arch = "wasm32"))]
     task: Option<Task<()>>,
-    #[cfg(target_arch = "wasm32")]
     store: Pkv,
+    pending: Batch,
 }
 
 impl Persister {
     /// Hand a batch of `(key, value)` writes off for persistence.
     ///
-    /// Non-blocking on native, where the worker does the fsync'd writes.
-    /// Inline on wasm.
-    fn submit(&mut self, batch: Vec<(String, String)>) {
-        if batch.is_empty() {
-            return;
-        }
+    /// Write inline on wasm or if the native worker has stopped.
+    fn submit(&mut self, batch: Batch) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Err(e) = self.tx.try_send(batch) {
-            error!("persist: failed to enqueue batch: {e}");
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let mut store = self.store.0.lock().unwrap();
-            for (key, value) in batch {
-                if let Err(e) = store.set_string(&key, &value) {
-                    error!("persist: {key}: {e}");
-                }
+        let batch = match self.tx.try_send(batch) {
+            Ok(()) => return,
+            Err(e) => {
+                error!("persist: worker unavailable, writing inline: {e}");
+                e.into_inner()
             }
-        }
+        };
+        write_batch(&mut *self.store.0.lock().unwrap(), &mut self.pending, batch);
     }
 
     /// Flush the worker's queue and join it before the process exits.
@@ -125,30 +121,43 @@ impl Persister {
     }
 }
 
-/// Create the [`Persister`], spawning the background writer on native.
-#[cfg(not(target_arch = "wasm32"))]
-fn spawn_persister(pkv: Pkv) -> Persister {
-    let (tx, rx) = async_channel::unbounded::<Vec<(String, String)>>();
-    let task = IoTaskPool::get().spawn(async move {
-        while let Ok(batch) = rx.recv().await {
-            let mut store = pkv.0.lock().unwrap();
-            for (key, value) in batch {
-                if let Err(e) = store.set_string(&key, &value) {
-                    error!("persist worker: {key}: {e}");
-                }
-            }
+/// Stop before writing indices or agreements that depend on a failed write.
+/// Retry the unfinished suffix on the next batch, even if the batch is empty.
+/// A newer value for the same key supersedes any outstanding write.
+fn write_batch(store: &mut impl Save, pending: &mut Batch, batch: Batch) {
+    gantz_store::coalesce_writes(pending, batch);
+    for (i, (key, value)) in pending.iter().enumerate() {
+        if let Err(e) = store.set_string(key, value) {
+            error!("persist: {key}: {e}");
+            pending.drain(..i);
+            return;
         }
-    });
-    Persister {
-        tx,
-        task: Some(task),
+    }
+    pending.clear();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn write_batches(store: Arc<Mutex<impl Save>>, rx: async_channel::Receiver<Batch>) {
+    let mut pending = Batch::new();
+    while let Ok(batch) = rx.recv().await {
+        write_batch(&mut *store.lock().unwrap(), &mut pending, batch);
+    }
+    if !pending.is_empty() {
+        write_batch(&mut *store.lock().unwrap(), &mut pending, Batch::new());
     }
 }
 
-/// Create the [`Persister`]. On wasm it writes inline with no worker.
-#[cfg(target_arch = "wasm32")]
-fn spawn_persister(pkv: Pkv) -> Persister {
-    Persister { store: pkv }
+fn spawn_persister(store: Pkv) -> Persister {
+    #[cfg(not(target_arch = "wasm32"))]
+    let (tx, rx) = async_channel::unbounded();
+    Persister {
+        #[cfg(not(target_arch = "wasm32"))]
+        tx,
+        #[cfg(not(target_arch = "wasm32"))]
+        task: Some(IoTaskPool::get().spawn(write_batches(store.0.clone(), rx))),
+        store,
+        pending: Batch::new(),
+    }
 }
 
 /// Spawn the background disk writer, sharing the populated store.
@@ -177,7 +186,7 @@ fn collect_batch_to_persist(
     focused: &FocusedHead,
     heads_query: &Query<OpenHeadDataReadOnly, With<OpenHead>>,
     window: Option<&Window>,
-) -> Vec<(String, String)> {
+) -> Batch {
     let mut batch = gantz_store::BatchWriter::default();
     gantz_store::save_registry_incremental(&mut batch, registry, persisted);
     crate::app::save_open_heads(&mut batch, tab_order, focused, heads_query);
@@ -229,7 +238,7 @@ fn persist_resources(
     let writes = batch.len();
     persister.submit(batch);
     debug!(
-        "persisted state ({:?}, {writes} writes, {} graphs, {} commits on disk)",
+        "submitted state ({:?}, {writes} writes, {} graphs, {} commits tracked)",
         start.elapsed(),
         persisted.graphs_len(),
         persisted.commits_len(),
@@ -240,7 +249,7 @@ fn persist_resources(
 /// batch, so a crash can leave the agreement behind the registry but never
 /// ahead of it.
 #[cfg(feature = "collab")]
-fn vault_batch(vault: &bevy_gantz_collab::PersistedVaultSynced) -> Vec<(String, String)> {
+fn vault_batch(vault: &bevy_gantz_collab::PersistedVaultSynced) -> Batch {
     let mut batch = gantz_store::BatchWriter::default();
     if let Some(synced) = &vault.0 {
         bevy_gantz_collab::storage::save_vault_synced(&mut batch, synced);
@@ -268,7 +277,7 @@ fn persist_egui_memory(mut persister: ResMut<Persister>, mut ctxs: EguiContexts)
         bevy_gantz_egui::storage::save_egui_memory(&mut batch, ctx);
     }
     persister.submit(batch.take());
-    debug!("persisted egui memory ({:?})", start.elapsed());
+    debug!("submitted egui memory ({:?})", start.elapsed());
 }
 
 /// On exit, write the full current state and drain the worker before quitting.
@@ -319,6 +328,111 @@ fn flush_on_exit(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use std::task::{Context, Waker};
+
+    struct FailOnce {
+        key: Option<String>,
+        written: Batch,
+    }
+
+    impl Save for FailOnce {
+        type Err = &'static str;
+
+        fn set_string(&mut self, key: &str, value: &str) -> Result<(), Self::Err> {
+            if self.key.as_deref() == Some(key) {
+                self.key = None;
+                return Err("write failed");
+            }
+            self.written.push((key.into(), value.into()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn worker_retries_content_and_index_before_shutdown() {
+        let mut registry = gantz_ca::Registry::default();
+        registry.add_graph(gantz_ca::DataGraph::default());
+        let mut persisted = gantz_store::PersistedRegistry::default();
+        let mut writer = gantz_store::BatchWriter::default();
+        gantz_store::save_registry_incremental(&mut writer, &registry, &mut persisted);
+        let first = writer.take();
+        gantz_store::save_registry_incremental(&mut writer, &registry, &mut persisted);
+        let unchanged = writer.take();
+        assert!(unchanged.is_empty());
+        assert_eq!(first.len(), 2);
+
+        for (i, (key, _)) in first.iter().enumerate() {
+            let store = Arc::new(Mutex::new(FailOnce {
+                key: Some(key.clone()),
+                written: Batch::new(),
+            }));
+            let (tx, rx) = async_channel::unbounded();
+            let mut worker = std::pin::pin!(write_batches(store.clone(), rx));
+            let mut cx = Context::from_waker(Waker::noop());
+            tx.try_send(first.clone()).unwrap();
+            assert!(worker.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(store.lock().unwrap().written, first[..i]);
+            for _ in 0..2 {
+                tx.try_send(unchanged.clone()).unwrap();
+                assert!(worker.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(store.lock().unwrap().written, first);
+            }
+        }
+    }
+
+    #[test]
+    fn an_edited_section_still_precedes_its_pending_index_and_agreement() {
+        use gantz_ca::{Datum, Key, Liveness, MergePolicy, Registry, Value};
+        let mut registry = Registry::default();
+        let mut persisted = gantz_store::PersistedRegistry::default();
+        let mut edit = |value| {
+            registry.set_section_value(
+                "foo",
+                MergePolicy::KeepExisting,
+                Liveness::Pinned,
+                Key::Name("test".parse().unwrap()),
+                Value::Datum(Datum::F64(value)),
+            );
+            let mut writer = gantz_store::BatchWriter::default();
+            gantz_store::save_registry_incremental(&mut writer, &registry, &mut persisted);
+            writer.take()
+        };
+        let mut first = edit(1.0);
+        let mut expected = edit(2.0);
+        assert_eq!(first.len(), 2);
+        assert_eq!(expected.len(), 1);
+        first.push(("vault-synced".into(), "agreement".into()));
+        let mut store = FailOnce {
+            key: Some(first[0].0.clone()),
+            written: Batch::new(),
+        };
+        let mut pending = Batch::new();
+        write_batch(&mut store, &mut pending, first.clone());
+        store.key = Some(first[0].0.clone());
+        write_batch(&mut store, &mut pending, expected.clone());
+        assert!(store.written.is_empty());
+        write_batch(&mut store, &mut pending, Batch::new());
+        expected.extend(first.into_iter().skip(1));
+        assert_eq!(store.written, expected);
+    }
+
+    #[test]
+    fn newer_write_supersedes_a_pending_retry() {
+        let mut store = FailOnce {
+            key: Some("index".into()),
+            written: Batch::new(),
+        };
+        let mut pending = Batch::new();
+        let old = vec![("index".into(), "old".into())];
+        let new = vec![
+            ("content".into(), "data".into()),
+            ("index".into(), "new".into()),
+        ];
+        write_batch(&mut store, &mut pending, old);
+        write_batch(&mut store, &mut pending, new.clone());
+        write_batch(&mut store, &mut pending, Batch::new());
+        assert_eq!(store.written, new);
+    }
 
     /// An exit ends the app with the frame that reports it, so the last save
     /// must run in that frame. With no window, the first frame is that frame.
