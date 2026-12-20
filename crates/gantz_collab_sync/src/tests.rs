@@ -281,6 +281,54 @@ fn joined_snapshot_adopts_over_placeholder_serves_and_opens() {
 }
 
 #[test]
+fn join_preserves_occupied_aside_names_and_reuses_the_local_tip() {
+    let fake = fake();
+    let mut sessions = Sessions::default();
+    let mut registry = ca::Registry::default();
+    let branch = name("foo");
+    let (local, _) = commit(&mut registry, None, graph(&[1]), 1);
+    let (first, _) = commit(&mut registry, None, graph(&[2]), 2);
+    let (second, _) = commit(&mut registry, None, graph(&[3]), 3);
+    let base = format!("foo-local-{}", local.display_short());
+    let suffix = name(&format!("{base}-2"));
+    let aside = name(&format!("{base}-3"));
+    registry.set_head(name(&base), first);
+    registry.set_head(suffix.clone(), second);
+
+    let g = graph(&[4]);
+    let host = Commit::new(Duration::from_secs(4), None, ca::graph_addr(&g));
+    let tip = ca::commit_addr(&host);
+    for _ in 0..2 {
+        registry.set_head(branch.clone(), local);
+        let session = SessionId::generate();
+        join_ticket(
+            &mut sessions,
+            &mut registry,
+            &fake.handle,
+            ticket(session, "foo"),
+            Duration::ZERO,
+        )
+        .unwrap();
+        fake.deliver(
+            &mut sessions,
+            &mut registry,
+            &OpenHeads::default(),
+            Event::Joined {
+                session,
+                heads: vec![(branch.clone(), tip)],
+                objects: objects(&host, &g),
+            },
+        );
+        assert_eq!(registry.head(&branch), Some(tip));
+        assert_eq!(registry.head(&name(&base)), Some(first));
+        assert_eq!(registry.head(&suffix), Some(second));
+        assert_eq!(registry.head(&aside), Some(local));
+        assert_eq!(registry.heads().count(), 4);
+        leave(&mut sessions, &fake.handle, session);
+    }
+}
+
+#[test]
 fn invalid_content_rejects_the_entire_snapshot() {
     let g = graph(&[1]);
     let commit = Commit::new(Duration::ZERO, None, ca::graph_addr(&g));

@@ -323,6 +323,19 @@ fn error_event(
     cx.effects.push(Effect::Error { session, message });
 }
 
+/// Keep the local tip under `base` or the first numbered name that would
+/// leave every other tip intact.
+pub(crate) fn free_name(registry: &ca::Registry, base: &str, local: ca::CommitAddr) -> ca::Name {
+    let Ok(mut candidate) = base.parse::<ca::Name>();
+    let mut i = 2usize;
+    while registry.head(&candidate).is_some_and(|h| h != local) {
+        let Ok(next) = format!("{base}-{i}").parse();
+        candidate = next;
+        i += 1;
+    }
+    candidate
+}
+
 /// Apply a join snapshot. Validate it with grandfathered staging, reconcile
 /// each name, fill the store and open the shared graph.
 fn apply_join_snapshot(
@@ -391,13 +404,9 @@ fn apply_join_snapshot(
                 ca::SyncStep::Unrelated => {
                     // The session owns the name. Rename the local graph aside
                     // rather than lose it or deadlock the join.
-                    let aside: ca::Name = format!("{name}-local-{}", local.display_short())
-                        .parse()
-                        .expect("names parse infallibly");
-                    log::warn!(
-                        "join: local '{name}' is unrelated to the session's; \
-                         renamed aside as '{aside}'"
-                    );
+                    let base = format!("{name}-local-{}", local.display_short());
+                    let aside = free_name(cx.registry, &base, local);
+                    log::warn!("join: moved unrelated local graph '{name}' to '{aside}'");
                     cx.registry.set_head(aside, local);
                     cx.registry.set_head(name.clone(), tip);
                     state.last_announced.insert(name.clone(), tip);
