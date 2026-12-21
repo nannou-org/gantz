@@ -807,16 +807,19 @@
 
 ;; The bjorklund onset pattern distributing `k` onsets as evenly as
 ;; possible over `n` slots, rotated left by `off` slots. `k` is clamped
-;; to `0..=n`. Returns a list of `n` booleans.
+;; to at most `n`. A negative `k` inverts the pattern of `-k` onsets.
+;; Returns a list of `n` booleans.
 (define (pat/euclid-bools k n off)
   (if (< n 1)
       '()
-      (let ((kk (pat//min2 (pat//max2 k 0) n)))
-        (pat//rotate
-         (list/concat
-          (pat//bjorklund-loop (pat//repeat (list #t) kk '())
-                               (pat//repeat (list #f) (- n kk) '())))
-         off))))
+      (if (< k 0)
+          (list/map not (pat/euclid-bools (- 0 k) n off))
+          (let ((kk (pat//min2 k n)))
+            (pat//rotate
+             (list/concat
+              (pat//bjorklund-loop (pat//repeat (list #t) kk '())
+                                   (pat//repeat (list #f) (- n kk) '())))
+             off)))))
 
 ;; Cyclic distance from each slot to the next onset, inclusive of the
 ;; current slot. Returns the empty list when there are no onsets at all.

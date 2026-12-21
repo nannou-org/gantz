@@ -87,6 +87,57 @@ fn notation_matches_combinators() {
             "(pat/fast 2 (pat/slowcat (list (pat/pure 'a) (pat/pure 'b))))",
             "0 2",
         ),
+        // A `:` stays inside the symbol.
+        ("bd:3", "(pat/pure (string->symbol \"bd:3\"))", "0 1"),
+        // A polymeter plays each sequence at the step rate of the first,
+        // so two steps take three slots.
+        (
+            "{a b c, d e}",
+            "(pat/stack (list (pat/fastcat (list (pat/pure 'a) (pat/pure 'b) (pat/pure 'c)))
+                              (pat/fastcat (list (pat/slowcat (list (pat/pure 'd) (pat/pure 'e)))
+                                                 (pat/slowcat (list (pat/pure 'e) (pat/pure 'd)))
+                                                 (pat/slowcat (list (pat/pure 'd) (pat/pure 'e)))))))",
+            "0 2",
+        ),
+        // `%n` sets the steps per cycle, so three steps take four slots.
+        (
+            "{a b c}%4",
+            "(pat/fastcat (list (pat/slowcat (list (pat/pure 'a) (pat/pure 'b) (pat/pure 'c)))
+                                (pat/slowcat (list (pat/pure 'b) (pat/pure 'c) (pat/pure 'a)))
+                                (pat/slowcat (list (pat/pure 'c) (pat/pure 'a) (pat/pure 'b)))
+                                (pat/slowcat (list (pat/pure 'a) (pat/pure 'b) (pat/pure 'c)))))",
+            "0 3",
+        ),
+        // A pattern of step counts picks the step count of each cycle.
+        (
+            "{a b}%<2 4>",
+            "(pat/slowcat (list (pat/fastcat (list (pat/pure 'a) (pat/pure 'b)))
+                                (pat/fast 2 (pat/fastcat (list (pat/pure 'a) (pat/pure 'b))))))",
+            "0 2",
+        ),
+        // Pattern arguments pick the euclid mask of each cycle.
+        (
+            "bd(<3 5>,8,<0 2>)",
+            "(pat/slowcat (list (pat/euclid-with (pat/pure 'bd) 3 8 0)
+                                (pat/euclid-with (pat/pure 'bd) 5 8 2)))",
+            "0 2",
+        ),
+        // A negative count inverts the mask, in a pattern too.
+        (
+            "bd(<-3>,8)",
+            "(pat/fastcat (list pat/silence (pat/pure 'bd) (pat/pure 'bd) pat/silence
+                                (pat/pure 'bd) (pat/pure 'bd) pat/silence (pat/pure 'bd)))",
+            "0 1",
+        ),
+        // A weight holds an alternation step for that many cycles, as
+        // one event.
+        (
+            "<a@2 b>",
+            "(pat/slow 3 (pat/timecat (list (list 2 (pat/pure 'a)) (list 1 (pat/pure 'b)))))",
+            "0 3",
+        ),
+        // A `/` after a symbol slows the step.
+        ("bd:3/2", "(pat/slow 2 (pat/pure (string->symbol \"bd:3\")))", "0 2"),
     ];
     for (notation, combinators, span) in rows {
         assert_m_eq(&mut vm, notation, combinators, span);
@@ -120,10 +171,10 @@ fn equivalent_notations_match() {
 fn notation_events() {
     let mut vm = new_pin_engine();
     let rows: &[(&str, &str)] = &[
-        // Exact rational atoms survive tokenization with the / between
+        // Exact rational atoms survive tokenization with the % between
         // digits.
         (
-            "1/4 3/4",
+            "1%4 3%4",
             "(((1 4) ((0 1) (1 2)) ((0 1) (1 2))) \
               ((3 4) ((1 2) (1 1)) ((1 2) (1 1))))",
         ),
