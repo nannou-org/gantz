@@ -171,10 +171,10 @@ fn equivalent_notations_match() {
 fn notation_events() {
     let mut vm = new_pin_engine();
     let rows: &[(&str, &str)] = &[
-        // Exact rational atoms survive tokenization with the / between
+        // Exact rational atoms survive tokenization with the % between
         // digits.
         (
-            "1/4 3/4",
+            "1%4 3%4",
             "(((1 4) ((0 1) (1 2)) ((0 1) (1 2))) \
               ((3 4) ((1 2) (1 1)) ((1 2) (1 1))))",
         ),

@@ -14,10 +14,9 @@
 //! - `a(3,8)` and `a(3,8,1)` apply a euclidean mask to the step. Each
 //!   argument is an integer or a pattern of integers, as in `a(<3 5>,8)`.
 //!   A negative count inverts the mask.
-//! - Atoms parse as numbers when possible, exact rationals like `3/4`
-//!   included. A `/` directly between the digits of a number stays in the
-//!   number. Other atoms are symbols. A symbol may hold a `:` after its
-//!   first character, as in `bd:3`.
+//! - Atoms parse as numbers when possible. `3%4` is the exact rational
+//!   3/4. A `/` always slows the step before it. Other atoms are symbols.
+//!   A symbol may hold a `:` after its first character, as in `bd:3`.
 //!
 //! Parsing happens at graph compile time in the `pat.mini` node, so the
 //! runtime never tokenizes. [`steel_src`] returns combinator source for
@@ -54,9 +53,9 @@ fn tokenize(src: &str) -> Option<Vec<Tok>> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        // A / directly between the digits of a number stays inside the
-        // number token. After a symbol, as in `bd3/2`, it slows the step.
-        let rational_slash = c == '/'
+        // A % directly between the digits of a number writes an exact
+        // rational. The number token holds it as `n/d`.
+        let ratio_percent = c == '%'
             && word.chars().last().is_some_and(|p| p.is_ascii_digit())
             && word.chars().all(|p| p.is_ascii_digit() || p == '-')
             && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
@@ -65,10 +64,12 @@ fn tokenize(src: &str) -> Option<Vec<Tok>> {
         let steps_percent = c == '%' && i > 0 && chars[i - 1] == '}';
         if c.is_whitespace() {
             flush(&mut word, &mut toks);
-        } else if steps_percent || (SPECIALS.contains(c) && !rational_slash) {
+        } else if steps_percent || SPECIALS.contains(c) {
             flush(&mut word, &mut toks);
             toks.push(Tok::Sym(c));
-        } else if c.is_ascii_alphanumeric() || WORD_EXTRAS.contains(c) || rational_slash {
+        } else if ratio_percent {
+            word.push('/');
+        } else if c.is_ascii_alphanumeric() || WORD_EXTRAS.contains(c) {
             word.push(c);
         } else {
             return None;
@@ -428,7 +429,12 @@ mod tests {
         );
         assert_eq!(steel_src("~").unwrap(), "pat/silence");
         assert_eq!(steel_src("0.5").unwrap(), "(pat/pure 0.5)");
-        assert_eq!(steel_src("3/4").unwrap(), "(pat/pure 3/4)");
+        assert_eq!(steel_src("3%4").unwrap(), "(pat/pure 3/4)");
+        // A / always slows the step before it.
+        assert_eq!(
+            steel_src("3/4").unwrap(),
+            "(pat/slow (pat/rationalize 4) (pat/pure 3))",
+        );
         assert_eq!(
             steel_src("bd*2").unwrap(),
             "(pat/fast (pat/rationalize 2) (pat/pure 'bd))",
@@ -460,7 +466,7 @@ mod tests {
         );
         // Fractional weights stay exact.
         assert_eq!(
-            steel_src("a@1/2 b").unwrap(),
+            steel_src("a@1%2 b").unwrap(),
             "(pat/timecat (list (list 1/2 (pat/pure 'a)) (list 1 (pat/pure 'b))))",
         );
         // A lone polymeter sequence at its own step rate is the sequence.
@@ -490,7 +496,7 @@ mod tests {
             "_ bd",
             "<>",
             "bd(3.5,8)",
-            "1/0",
+            "1%0",
             "bd\"quote",
             "bd(3,8",
             "[a,",
