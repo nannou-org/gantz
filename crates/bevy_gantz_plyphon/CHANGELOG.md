@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/nannou-org/gantz/compare/bevy_gantz_plyphon-v0.6.0...bevy_gantz_plyphon-v0.7.0) - 2026-12-21
+
+### Added
+
+- [**breaking**] define the DSP nodes as data
+- meter each output channel in the status line
+- open panes and settings from the status line
+- show save time, links, audio and vm history in the status line
+- [**breaking**] move base graphs into dot namespaces
+- [**breaking**] rename old base graph names on load and import
+
+### Fixed
+
+- *(bevy_gantz_plyphon)* reclaim unused child templates after edits and closures
+- *(bevy_gantz_plyphon)* retry rejected control values within budget
+- *(bevy_gantz_plyphon)* reuse one engine block for audio output
+- *(bevy_gantz_plyphon)* hold private buses until the last synth retires
+- *(bevy_gantz_plyphon)* run silently when AudioWorklet is unavailable
+- *(bevy_gantz_plyphon)* start fade deadlines after sending gain commands
+
+### Other
+
+- *(bevy_gantz_plyphon)* cover private bus ownership through failed swaps and fades
+- *(bevy_gantz_plyphon)* split synth updates into focused passes
+- *(bevy_gantz_plyphon)* unify part rollback and retirement
+- *(bevy_gantz_plyphon)* separate audio, UI and allocation from the synth driver
+- [**breaking**] compose node kinds at run time
+- [**breaking**] move the format, export and base modules to gantz_edit
+
 ## [0.6.0](https://github.com/nannou-org/gantz/compare/bevy_gantz_plyphon-v0.5.0...bevy_gantz_plyphon-v0.6.0) - 2026-10-17
 
 ### Other

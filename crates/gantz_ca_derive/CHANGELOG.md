@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/nannou-org/gantz/compare/gantz_ca_derive-v0.2.2...gantz_ca_derive-v0.2.3) - 2026-12-21
+
+### Fixed
+
+- *(gantz_ca_derive)* infer bounds from hashed field types and reject invalid attributes
+
 ## [0.2.2](https://github.com/nannou-org/gantz/compare/gantz_ca_derive-v0.2.1...gantz_ca_derive-v0.2.2) - 2026-09-26
 
 ### Other
