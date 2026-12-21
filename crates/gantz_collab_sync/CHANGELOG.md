@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/nannou-org/gantz/compare/gantz_collab_sync-v0.3.0...gantz_collab_sync-v0.4.0) - 2026-12-21
+
+### Added
+
+- *(collab)* recover missed tips through scoped digest pulls
+- *(gantz_edit)* rename named graphs across a registry
+
+### Fixed
+
+- *(collab)* preserve occupied local names when joining a session
+- *(gantz_cli)* Parse session tickets once and disconnect on Ctrl-C
+- *(gantz_collab_sync)* Stop decoding joins at the first malformed graph
+
+### Other
+
+- *(gantz_collab_sync)* Share object decoding and verification on join
+- *(gantz_ca)* [**breaking**] tidy the registry API
+
 ## [0.3.0](https://github.com/nannou-org/gantz/compare/gantz_collab_sync-v0.2.0...gantz_collab_sync-v0.3.0) - 2026-10-17
 
 ### Added
