@@ -58,6 +58,9 @@
         machine.fail(f"sudo -u alice {gantz} vault grants --dir /var/lib/gantz-vault")
         client = f"sudo -u alice {gantz} vault client --direct --identity /home/alice/key --locator /tmp/locator"
         peer = machine.succeed(f"{client} id").strip()
+        # No locator exists yet. Empty input must fail before connecting.
+        out = machine.fail(f"echo | {client} push jam --base new 2>&1")
+        assert "stdin: expected a .gantz file" in out, out
         locator = machine.succeed("gantz-vault locator").strip()
         assert locator != ticket
         machine.succeed(f"echo {locator} >/tmp/locator")
@@ -73,6 +76,8 @@
         machine.fail(create)
         machine.succeed(f"gantz-vault revoke {peer}")
         machine.fail(f"{client} list")
+        for action in ["granted vault access to", "revoked vault access for"]:
+            machine.wait_until_succeeds(f"journalctl -u gantz-vault | grep -F '{action} {peer}'")
 
     with subtest("the ticket is never logged or left on disk"):
         machine.fail("journalctl -u gantz-vault | grep -q gantzvault")
