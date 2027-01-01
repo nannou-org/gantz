@@ -86,6 +86,10 @@ impl Net {
 
     /// Link device `d`, never synced before, and bring its link up.
     fn link(&mut self, d: usize, local_only: &[&str]) {
+        self.connect(d, local_only, false);
+    }
+
+    fn connect(&mut self, d: usize, local_only: &[&str], pull_only: bool) {
         let id = iroh::EndpointId::from_bytes(&self.peer.0).unwrap();
         let ticket = VaultTicket {
             vault: self.id,
@@ -97,7 +101,7 @@ impl Net {
         vault::link(
             &mut device.sessions,
             &device.fake.handle,
-            ticket,
+            if pull_only { ticket.locator() } else { ticket },
             Synced::default(),
             local_only,
         )
@@ -261,6 +265,69 @@ fn first_link_uploads_local_graphs_and_a_second_device_adopts_them() {
     net.settle();
     net.assert_converged();
     assert_eq!(net.devices[1].link().status, VaultStatus::Live);
+}
+
+#[test]
+fn locator_follows_the_vault_without_publishing_or_replacing_drafts() {
+    let mut net = Net::new(2);
+    let first = edit(&mut net, 0, "jam", 1, 1);
+    edit(&mut net, 0, "riff", 2, 2);
+    describe(&mut net, 0, "riff", "initial");
+    net.link(0, &[]);
+    net.settle();
+    net.connect(1, &[], true);
+    assert!(!net.devices[1].link().is_current());
+    net.settle();
+    net.assert_converged();
+    assert!(net.devices[1].link().is_current());
+    assert_eq!(net.devices[1].link().remote().heads[&name("jam")], first);
+
+    let draft = edit(&mut net, 1, "jam", 3, 3);
+    edit(&mut net, 1, "new", 4, 4);
+    describe(&mut net, 1, "riff", "local");
+    net.settle();
+    assert_eq!(net.registry.head(&name("jam")), Some(first));
+    assert!(net.registry.head(&name("new")).is_none());
+
+    edit(&mut net, 0, "jam", 5, 5);
+    describe(&mut net, 0, "riff", "remote");
+    let fresh = edit(&mut net, 0, "fresh", 6, 6);
+    net.settle();
+    assert_eq!(net.devices[1].heads()[&name("fresh")], fresh);
+    assert_eq!(net.devices[1].heads()[&name("jam")], draft);
+    assert_eq!(
+        description(&net, 1, &name("riff")).as_deref(),
+        Some("local")
+    );
+    assert!(!net.devices[1].link().is_current());
+    assert!(
+        !net.devices[1]
+            .sent
+            .iter()
+            .any(|cmd| matches!(cmd, Command::Push { .. }))
+    );
+}
+
+#[test]
+fn a_single_checkout_fetches_only_the_requested_history_and_description() {
+    let mut net = Net::new(2);
+    let jam = edit(&mut net, 0, "jam", 1, 1);
+    let other = edit(&mut net, 0, "other", 2, 2);
+    describe(&mut net, 0, "jam", "one");
+    net.link(0, &[]);
+    net.settle();
+    net.connect(1, &[], true);
+    net.devices[1]
+        .sessions
+        .vault
+        .as_mut()
+        .unwrap()
+        .follow_only(name("jam"));
+    net.settle();
+    assert!(net.devices[1].link().is_current());
+    assert_eq!(net.devices[1].heads(), BTreeMap::from([(name("jam"), jam)]));
+    assert_eq!(description(&net, 1, &name("jam")).as_deref(), Some("one"));
+    assert!(!net.devices[1].registry.commits().contains_key(&other));
 }
 
 #[test]
@@ -693,6 +760,16 @@ fn serve_push_refuses_stale_and_foreign_metadata() {
         meta: Some(gantz_collab::MetaChange { base, entries }),
     };
     let entries = store::name_meta(&device, &jam);
+    let misplaced = Push {
+        objects: entries.clone(),
+        meta: None,
+        ..meta_push(None, Default::default())
+    };
+    assert!(matches!(
+        serve_push(&mut vault, id, misplaced),
+        PushOutcome::Invalid(_)
+    ));
+    assert!(store::meta_addr(&vault, &jam).is_none());
     let stale_base = Some(ca::ContentAddr::from([9; 32]));
     let stale = serve_push(&mut vault, id, meta_push(stale_base, entries.clone()));
     let unchanged = NameState {

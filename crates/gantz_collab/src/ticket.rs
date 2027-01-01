@@ -36,8 +36,8 @@ pub struct SessionTicket {
 /// Everything a device needs to link to a vault. The vault's identity and
 /// dialable address, plus the secret that pairs a new device.
 ///
-/// Encodes as a `gantzvault…` base32 string. It carries the pairing secret,
-/// so it is as sensitive as a password.
+/// Encodes as a `gantzvault…` base32 string. Keep it as private as a
+/// password unless you have removed the secret with [`Self::locator`].
 ///
 /// It carries no protocol version. A device keeps its ticket across
 /// upgrades of itself and the vault, so the version probe decides
@@ -81,6 +81,19 @@ impl SessionTicket {
 }
 
 impl VaultTicket {
+    /// The public address a managed peer can use to link without pairing.
+    pub fn locator(&self) -> Self {
+        Self {
+            pairing: PairingSecret::REDACTED,
+            ..self.clone()
+        }
+    }
+
+    /// Whether the pairing secret has been removed.
+    pub fn is_locator(&self) -> bool {
+        self.pairing.is_redacted()
+    }
+
     /// The vault's identity.
     pub fn host_id(&self) -> PeerId {
         PeerId(*self.host.id.as_bytes())
@@ -196,6 +209,23 @@ mod tests {
             vec![],
         );
         assert!(VaultTicket::from_str(&session.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_locator_keeps_the_address_but_cannot_pair() {
+        let ticket = VaultTicket {
+            vault: SessionId([3; 32]),
+            pairing: PairingSecret::generate(),
+            host: EndpointAddr::from(crate::Identity::generate().secret_key().public()),
+        };
+        let locator: VaultTicket = ticket.locator().to_string().parse().unwrap();
+        assert!(!ticket.is_locator());
+        assert!(locator.is_locator());
+        assert_eq!(locator.vault, ticket.vault);
+        assert_eq!(locator.host, ticket.host);
+        assert_eq!(crate::proto::encode(&locator.pairing), [0; 32]);
+        assert!(!ticket.pairing.matches(&locator.pairing));
+        assert!(!locator.pairing.matches(&locator.pairing));
     }
 
     // A fixed ticket's bytes are pinned, so a layout change must come as a

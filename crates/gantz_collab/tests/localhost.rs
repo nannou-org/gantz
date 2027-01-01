@@ -344,6 +344,7 @@ fn vaults_pair_link_push_fetch_and_notify() {
         .send_blocking(Command::HostVault(VaultEntry {
             id: vault_id,
             access: Default::default(),
+            policy: Default::default(),
             pairing,
             store: served,
         }))
@@ -515,4 +516,71 @@ fn vaults_pair_link_push_fetch_and_notify() {
         _ => None,
     });
     assert_eq!(reason, "access denied");
+}
+
+#[test]
+#[ignore = "binds real sockets"]
+fn revocation_and_expiry_close_idle_vault_watches() {
+    use gantz_collab::{
+        PairingSecret, VaultAccess, VaultEntry, VaultGrant, VaultPolicy, VaultTicket,
+    };
+    use std::time::SystemTime;
+
+    let host = gantz_collab::spawn(Identity::generate(), local("vault"));
+    let policy = VaultPolicy::default();
+    host.cmds
+        .send_blocking(Command::HostVault(VaultEntry {
+            id: SessionId::generate(),
+            access: Default::default(),
+            policy: policy.clone(),
+            pairing: PairingSecret::generate(),
+            store: Default::default(),
+        }))
+        .unwrap();
+    let locator = wait_for(&host, |e| match e {
+        Event::VaultTicketReady { ticket, .. } => {
+            Some(ticket.parse::<VaultTicket>().unwrap().locator())
+        }
+        _ => None,
+    });
+    let identity = Identity::generate();
+    let peer = identity.peer_id();
+    let reader = gantz_collab::spawn(identity, local("reader"));
+    let read = VaultGrant {
+        access: VaultAccess::Read,
+        expires: None,
+    };
+    for expire in [false, true] {
+        policy.set(peer, Some(read));
+        reader
+            .cmds
+            .send_blocking(Command::Link(locator.clone()))
+            .unwrap();
+        wait_for(&reader, |e| match e {
+            Event::LinkUp { .. } => Some(()),
+            Event::LinkDenied { reason, .. } => panic!("reader refused: {reason}"),
+            _ => None,
+        });
+        if expire {
+            let end = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs() + 1;
+            policy.set(
+                peer,
+                Some(VaultGrant {
+                    expires: Some(end),
+                    ..read
+                }),
+            );
+        } else {
+            policy.set(peer, None);
+        }
+        wait_for(&reader, |e| match e {
+            Event::LinkDown { .. } => Some(()),
+            _ => None,
+        });
+        wait_for(&reader, |e| match e {
+            Event::LinkDenied { .. } => Some(()),
+            Event::LinkUp { .. } => panic!("reader regained access"),
+            _ => None,
+        });
+    }
 }

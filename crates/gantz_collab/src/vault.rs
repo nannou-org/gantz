@@ -24,12 +24,13 @@
 //! only while its digest is still the change's `base`. Devices fetch a
 //! name's metadata with [`ObjectRef::Meta`].
 //!
-//! Access is by pairing. The vault ticket carries a [`PairingSecret`]. A
-//! `Hello` that presents it from an unknown peer adds that peer to the
-//! vault's allowlist and emits [`Event::DeviceSeen`]. A `Hello` without it
-//! from an unknown peer is refused and emits [`Event::DeviceRefused`]. Every
-//! other request needs an allowlisted peer. A `Hello` for another protocol
-//! version never pairs.
+//! Paired devices have full access. A compatible `Hello` from an unknown
+//! peer with the [`PairingSecret`] pairs it and emits [`Event::DeviceSeen`].
+//! Without the secret the vault emits [`Event::DeviceRefused`].
+//!
+//! Peers managed by [`VaultPolicy`] can link with a public
+//! [`locator`](crate::VaultTicket::locator). They never pair, even if they
+//! present the secret. A grant can expire or be revoked while a link is open.
 //!
 //! [`SyncRequest::Hello`]: crate::SyncRequest::Hello
 //! [`SyncRequest::Watch`]: crate::SyncRequest::Watch
@@ -46,8 +47,13 @@ use crate::{
     session::{PeerId, SessionId},
 };
 use gantz_ca::{CommitAddr, ContentAddr, Name, Registry};
+use n0_future::time::{Duration, SystemTime, timeout};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
+use tokio::sync::watch;
 
 /// A vault's unique identifier. 32 random bytes, minted when the vault is
 /// first created.
@@ -58,12 +64,46 @@ pub type VaultId = SessionId;
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct PairingSecret([u8; 32]);
 
+/// What a managed peer may do on a vault.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum VaultAccess {
+    /// Watch names and fetch content.
+    Read,
+    /// Read and push changes. Only paired devices may remove names.
+    Write,
+}
+
+/// Access for one managed peer.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VaultGrant {
+    pub access: VaultAccess,
+    /// First Unix second without access. `None` grants access until revoked.
+    pub expires: Option<u64>,
+}
+
+/// Live grants shared by the host and application. Clones see every update.
+#[derive(Clone, Debug, Default)]
+pub struct VaultPolicy(watch::Sender<Grants>);
+
+#[derive(Debug, Default)]
+pub(crate) struct Grants(BTreeMap<PeerId, Option<VaultGrant>>);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Permission {
+    Unknown,
+    Device,
+    Managed(VaultAccess, Option<Duration>),
+    Denied,
+}
+
 /// A vault's configuration plus its served content.
 #[derive(Debug)]
 pub struct VaultEntry {
     pub id: VaultId,
     /// The paired devices.
     pub access: BTreeSet<PeerId>,
+    /// Managed grants take precedence over device access.
+    pub policy: VaultPolicy,
     pub pairing: PairingSecret,
     pub store: Registry,
 }
@@ -126,7 +166,99 @@ pub enum WatchMsg {
 #[derive(Debug)]
 pub struct PushReply(pub(crate) async_channel::Sender<Result<NameState, String>>);
 
+impl VaultPolicy {
+    /// Set or revoke a grant. Revoked peers remain managed and cannot pair.
+    pub fn set(&self, peer: PeerId, grant: Option<VaultGrant>) {
+        self.0.send_modify(|grants| {
+            grants.0.insert(peer, grant);
+        });
+    }
+
+    /// Whether to ignore a queued [`Event::DeviceSeen`](crate::Event::DeviceSeen)
+    /// for this peer. Expired and revoked grants still exclude pairing.
+    pub fn is_managed(&self, peer: PeerId) -> bool {
+        self.grants().0.contains_key(&peer)
+    }
+
+    /// Check a managed push again before persisting it. This does not
+    /// consult the paired devices in [`VaultEntry::access`].
+    pub fn allows_push(&self, peer: PeerId, push: &Push) -> bool {
+        self.grants().permission(peer, false).allows_push(push)
+    }
+
+    pub(crate) fn grants(&self) -> watch::Ref<'_, Grants> {
+        self.0.borrow()
+    }
+
+    /// Stop a watch even when no names change or a write is blocked.
+    pub(crate) async fn revoked(&self, peer: PeerId, paired: bool) {
+        let mut changes = self.0.subscribe();
+        loop {
+            let permission = changes.borrow_and_update().permission(peer, paired);
+            match permission {
+                Permission::Unknown | Permission::Denied => return,
+                Permission::Managed(_, Some(remaining)) => {
+                    // Browser timers accept at most i32::MAX milliseconds.
+                    let limit = Duration::from_millis(i32::MAX as u64);
+                    let _ = timeout(remaining.min(limit), changes.changed()).await;
+                }
+                Permission::Device | Permission::Managed(_, None) => {
+                    let _ = changes.changed().await;
+                }
+            }
+        }
+    }
+}
+
+impl Grants {
+    pub(crate) fn permission(&self, peer: PeerId, paired: bool) -> Permission {
+        match self.0.get(&peer) {
+            None if paired => Permission::Device,
+            None => Permission::Unknown,
+            Some(None) => Permission::Denied,
+            Some(Some(grant)) => {
+                let remaining = grant.expires.map(|end| {
+                    let now = SystemTime::UNIX_EPOCH.elapsed().unwrap_or(Duration::MAX);
+                    Duration::from_secs(end).saturating_sub(now)
+                });
+                match remaining {
+                    Some(Duration::ZERO) => Permission::Denied,
+                    _ => Permission::Managed(grant.access, remaining),
+                }
+            }
+        }
+    }
+}
+
+impl VaultEntry {
+    pub(crate) fn permission(&self, peer: PeerId) -> Permission {
+        self.policy
+            .grants()
+            .permission(peer, self.access.contains(&peer))
+    }
+}
+
+impl Permission {
+    pub(crate) fn allows_read(self) -> bool {
+        matches!(self, Self::Device | Self::Managed(..))
+    }
+
+    pub(crate) fn allows_write(self) -> bool {
+        matches!(self, Self::Device | Self::Managed(VaultAccess::Write, _))
+    }
+
+    pub(crate) fn allows_push(self, push: &Push) -> bool {
+        self.allows_write() && (push.tip.is_some() || matches!(self, Self::Device))
+    }
+}
+
 impl PairingSecret {
+    pub(crate) const REDACTED: Self = Self([0; 32]);
+
+    pub(crate) fn is_redacted(&self) -> bool {
+        self.0 == Self::REDACTED.0
+    }
+
     /// A fresh random secret.
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
@@ -136,14 +268,15 @@ impl PairingSecret {
         Self(bytes)
     }
 
-    /// Whether `other` is this secret. The comparison takes the same time
-    /// wherever the bytes differ.
+    /// Whether `other` is this secret. A redacted secret never pairs.
     pub fn matches(&self, other: &Self) -> bool {
-        self.0
-            .iter()
-            .zip(&other.0)
-            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-            == 0
+        !other.is_redacted()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+                == 0
     }
 }
 

@@ -22,8 +22,10 @@
 //! - `bevy_pkv.redb`: the registry, the vault's identity and its config.
 //! - `ticket.sock`: while `serve` runs, the socket that hands out the link
 //!   ticket. Unix only.
-//! - `lock`: held by whichever vault command runs, so `devices` and
-//!   `revoke` cannot race a running `serve`.
+//! - `admin.sock`: while `serve` runs, the socket for managing grants and
+//!   requesting a public locator. Only `ticket.sock` serves a pairing secret.
+//! - `lock`: held by whichever command opens the store. While the vault is
+//!   running, only its event loop writes to the store.
 //!
 //! Every vault command refuses a directory that a newer gantz wrote, and
 //! refuses to replace an identity or config it cannot read. Either would
@@ -49,6 +51,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use tracing::{info, warn};
 
+mod admin;
+
 #[derive(Args)]
 pub struct VaultArgs {
     #[command(subcommand)]
@@ -71,10 +75,29 @@ pub enum VaultCommand {
     /// Only the user that runs the vault can ask for it. The vault logs that
     /// it issued a ticket, but never the ticket itself.
     Ticket(DirArgs),
-    /// List the paired devices.
+    /// Print the public address of the running vault without its pairing secret.
+    Locator(DirArgs),
+    /// Grant or replace access for a peer on the running vault.
+    /// Write includes read access but does not allow deleting names.
+    Grant {
+        /// The peer id, in full hex.
+        peer: PeerId,
+        #[arg(value_parser = ["read", "write"])]
+        access: String,
+        /// Expire at this Unix time. By default a grant has no expiry.
+        #[arg(long, value_name = "UNIX_SECONDS")]
+        until: Option<u64>,
+        #[command(flatten)]
+        dir: DirArgs,
+    },
+    /// List managed grants on the running vault, including expired grants.
+    Grants(DirArgs),
+    /// List the paired devices while the vault is stopped.
     Devices(DirArgs),
-    /// Unpair a device and rotate the pairing secret, so the old ticket no
-    /// longer pairs. Takes effect when the vault next starts.
+    /// Revoke a managed grant whether the vault is running or stopped.
+    ///
+    /// To unpair a device, stop the vault first. Unpairing also rotates
+    /// the pairing secret and invalidates old link tickets.
     Revoke(RevokeArgs),
 }
 
@@ -101,7 +124,7 @@ pub struct ServeArgs {
 
 #[derive(Args)]
 pub struct RevokeArgs {
-    /// The device's id, as `gantz vault devices` prints it.
+    /// The peer id from `gantz vault grants` or `gantz vault devices`.
     pub peer: PeerId,
     #[command(flatten)]
     pub dir: DirArgs,
@@ -138,8 +161,9 @@ pub(crate) struct Dir {
 
 /// A running vault: its directory, runtime and registry.
 pub struct Vault {
-    /// Before `dir`, so the socket is removed before the lock is released.
+    /// Drop both sockets before releasing the directory lock.
     tickets: TicketServer,
+    admin: admin::Server,
     dir: Dir,
     handle: Handle,
     pub(crate) config: Config,
@@ -151,9 +175,14 @@ pub struct Vault {
 /// `ticket.sock`, then closes the connection. Connecting is the whole
 /// request. Removes the socket when dropped.
 pub(crate) struct TicketServer {
-    path: PathBuf,
     /// The latest link ticket, once the runtime has minted one.
     ticket: Arc<Mutex<Option<String>>>,
+    _socket: Socket,
+}
+
+/// One private Unix listener. Drop it before releasing the vault lock.
+struct Socket {
+    path: PathBuf,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -186,6 +215,7 @@ impl Vault {
         let mut dir = Dir::create(path)?;
         let identity = gantz_collab::identity::load(&dir.store).map_err(|e| refused(path, e))?;
         let config = load_config(&dir)?;
+        let grants = admin::load(&dir, config.as_ref())?;
         let (mut registry, unreadable) = gantz_store::load_registry(&dir.store);
         let meta =
             gantz_store::writable_meta(&dir.store, &unreadable).map_err(|e| refused(path, e))?;
@@ -242,6 +272,7 @@ impl Vault {
         );
         remove_old_ticket(&dir.path)?;
         let tickets = TicketServer::start(&dir.path)?;
+        let admin = admin::Server::start(&dir.path, grants)?;
         let runtime = RuntimeConfig {
             infra,
             port,
@@ -251,6 +282,7 @@ impl Vault {
         let entry = VaultEntry {
             id: config.id,
             access: config.devices.keys().copied().collect(),
+            policy: admin.policy.clone(),
             pairing: config.pairing,
             store: registry.clone(),
         };
@@ -260,6 +292,7 @@ impl Vault {
             .map_err(|_| "the collab runtime is gone".to_string())?;
         Ok(Self {
             tickets,
+            admin,
             dir,
             handle,
             config,
@@ -275,9 +308,7 @@ impl Vault {
     /// exits without waiting for that.
     pub fn serve(mut self) -> Result<(), String> {
         let interrupted = stop_on_interrupt(Shutdown::WakeReceiver(&self.handle))?;
-        while let Ok(event) = self.handle.events.recv_blocking() {
-            self.handle(event)?;
-        }
+        self.drive()?;
         if interrupted.load(Ordering::Relaxed) {
             info!("stopped");
             Ok(())
@@ -286,9 +317,35 @@ impl Vault {
         }
     }
 
+    /// Serialize grant changes with push decisions. Both queues wake the
+    /// same receiver, even when the runtime has no events for a long time.
+    fn drive(&mut self) -> Result<(), String> {
+        use std::task::{Context, Poll};
+        let events = self.handle.events.clone();
+        let waker = self.admin.waker.clone();
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            let mut event = std::pin::pin!(events.recv());
+            loop {
+                self.admin
+                    .poll(&mut self.dir, &self.config, &self.tickets)?;
+                match event.as_mut().poll(&mut cx) {
+                    Poll::Ready(Ok(event)) => {
+                        self.handle(event)?;
+                        break;
+                    }
+                    Poll::Ready(Err(_)) => return Ok(()),
+                    Poll::Pending => self.admin.ready.recv().map_err(|e| e.to_string())?,
+                }
+            }
+        }
+    }
+
     /// Handle the runtime events waiting now.
     #[cfg(test)]
     pub(crate) fn step(&mut self) -> Result<(), String> {
+        self.admin
+            .poll(&mut self.dir, &self.config, &self.tickets)?;
         while let Ok(event) = self.handle.events.try_recv() {
             self.handle(event)?;
         }
@@ -316,6 +373,10 @@ impl Vault {
                 paired,
                 ..
             } => {
+                // A grant can arrive while a pairing event is queued.
+                if self.admin.policy.is_managed(peer) {
+                    return Ok(());
+                }
                 if paired {
                     info!("paired device {} ({app})", peer.to_hex());
                 }
@@ -344,6 +405,13 @@ impl Vault {
             Event::PushRequest {
                 from, push, reply, ..
             } => {
+                // Access may have changed while the push waited in the event queue.
+                if !self.config.devices.contains_key(&from)
+                    && !self.admin.policy.allows_push(from, &push)
+                {
+                    reply.refuse("access denied".to_string());
+                    return Ok(());
+                }
                 let (name, tip) = (push.name.clone(), push.tip);
                 let head = self.registry.head(&name);
                 match gantz_collab_sync::serve_push(&mut self.registry, self.config.id, push) {
@@ -401,22 +469,21 @@ impl TicketServer {
     /// socket left there by an earlier run is stale.
     #[cfg(unix)]
     pub(crate) fn start(dir: &Path) -> Result<Self, String> {
-        let path = dir.join(TICKET_SOCKET);
-        let at = |e: std::io::Error| format!("{}: {e}", path.display());
-        remove_if_present(&path).map_err(at)?;
-        let listener = std::os::unix::net::UnixListener::bind(&path).map_err(at)?;
-        restrict(&path, 0o600).map_err(at)?;
-        let ticket = Arc::new(Mutex::new(None));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let (ticket, stop) = (Arc::clone(&ticket), Arc::clone(&stop));
-            std::thread::spawn(move || serve_tickets(&listener, &ticket, &stop))
-        };
+        use std::io::Write;
+        let ticket = Arc::new(Mutex::new(None::<String>));
+        let latest = Arc::clone(&ticket);
+        let socket = Socket::start(dir.join(TICKET_SOCKET), move |mut stream| {
+            let Some(ticket) = lock(&latest).clone() else {
+                return;
+            };
+            match stream.write_all(ticket.as_bytes()) {
+                Ok(()) => info!("issued a link ticket"),
+                Err(e) => warn!("failed to issue a link ticket: {e}"),
+            }
+        })?;
         Ok(Self {
-            path,
             ticket,
-            stop,
-            thread: Some(thread),
+            _socket: socket,
         })
     }
 
@@ -431,6 +498,39 @@ impl TicketServer {
         if lock(&self.ticket).replace(ticket).is_none() {
             info!("ready to link devices. `gantz vault ticket` prints the link ticket");
         }
+    }
+}
+
+#[cfg(unix)]
+impl Socket {
+    fn start(
+        path: PathBuf,
+        serve: impl Fn(std::os::unix::net::UnixStream) + Send + 'static,
+    ) -> Result<Self, String> {
+        let at = |e: std::io::Error| format!("{}: {e}", path.display());
+        // Only the lock holder can bind. Any previous socket is stale.
+        remove_if_present(&path).map_err(at)?;
+        let listener = std::os::unix::net::UnixListener::bind(&path).map_err(at)?;
+        restrict(&path, 0o600).map_err(at)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(stream) = stream {
+                        serve(stream);
+                    }
+                }
+            })
+        };
+        Ok(Self {
+            path,
+            stop,
+            thread: Some(thread),
+        })
     }
 }
 
@@ -485,7 +585,7 @@ impl Save for Checked<'_> {
     }
 }
 
-impl Drop for TicketServer {
+impl Drop for Socket {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         // A connection wakes the listener so that it sees the stop. Without
@@ -506,8 +606,25 @@ pub fn run(args: VaultArgs, conf: &Conf) -> i32 {
     let result = match args.command {
         VaultCommand::Serve(args) => serve(args, conf),
         VaultCommand::Ticket(args) => ticket(args, conf),
+        VaultCommand::Locator(dir) => admin::run(dir, conf, "locator"),
+        VaultCommand::Grant {
+            peer,
+            access,
+            until,
+            dir,
+        } => {
+            let until = until.map_or_else(String::new, |time| format!(" {time}"));
+            admin::run(
+                dir,
+                conf,
+                &format!("grant {} {access}{until}", peer.to_hex()),
+            )
+        }
+        VaultCommand::Grants(dir) => admin::run(dir, conf, "grants"),
         VaultCommand::Devices(args) => devices(args, conf),
-        VaultCommand::Revoke(args) => revoke(args, conf),
+        VaultCommand::Revoke(args) => {
+            vault_dir(&args.dir, conf).and_then(|path| revoke(&path, args.peer))
+        }
     };
     match result {
         Ok(()) => 0,
@@ -554,14 +671,23 @@ fn devices(args: DirArgs, conf: &Conf) -> Result<(), String> {
     Ok(())
 }
 
-/// Unpair a device and rotate the pairing secret, so the old ticket no
-/// longer pairs. Takes effect when the vault next starts.
-fn revoke(args: RevokeArgs, conf: &Conf) -> Result<(), String> {
-    let peer = args.peer.to_hex();
-    let mut dir = Dir::open(&vault_dir(&args.dir, conf)?)?;
+/// Only unpairing a device needs a stopped vault and a new pairing secret.
+fn revoke(path: &Path, id: PeerId) -> Result<(), String> {
+    let peer = id.to_hex();
+    if let Some(reply) = admin::request(path, &format!("revoke {peer}"))? {
+        println!("{reply}");
+        return Ok(());
+    }
+    let mut dir = Dir::open(path)?;
     let mut config = load_config(&dir)?.ok_or_else(|| no_vault(&dir))?;
-    if config.devices.remove(&args.peer).is_none() {
-        return Err(format!("{peer} is not a paired device"));
+    let mut grants = admin::load(&dir, Some(&config))?;
+    if matches!(grants.get(&id), Some(Some(_))) {
+        admin::store_grant(&mut dir, &mut grants, id, None)?;
+        println!("Revoked {peer}.");
+        return Ok(());
+    }
+    if config.devices.remove(&id).is_none() {
+        return Err(format!("{peer} has no grant and is not a paired device"));
     }
     config.pairing = PairingSecret::generate();
     checked(&mut dir.store, |s| {
@@ -656,32 +782,7 @@ pub(crate) fn request_ticket(_dir: &Path) -> Result<String, String> {
     Err("the vault hands out its ticket over a Unix socket, so it runs on Unix only".into())
 }
 
-/// Hand the latest ticket to each process that connects, until `stop`.
-/// Logs only that it handed one out.
-#[cfg(unix)]
-fn serve_tickets(
-    listener: &std::os::unix::net::UnixListener,
-    ticket: &Mutex<Option<String>>,
-    stop: &AtomicBool,
-) {
-    use std::io::Write;
-    for stream in listener.incoming() {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        // A request before the first ticket gets none, and the requester
-        // reports that.
-        let (Ok(mut stream), Some(ticket)) = (stream, lock(ticket).clone()) else {
-            continue;
-        };
-        match stream.write_all(ticket.as_bytes()) {
-            Ok(()) => info!("issued a link ticket"),
-            Err(e) => warn!("failed to issue a link ticket: {e}"),
-        }
-    }
-}
-
-/// Connect to the ticket socket at `path`, so that its listener wakes.
+/// Connect to the socket at `path` to wake its listener.
 /// Returns whether that worked.
 #[cfg(unix)]
 fn wake(path: &Path) -> bool {
