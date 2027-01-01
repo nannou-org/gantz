@@ -33,9 +33,9 @@ use crate::{
     identity::Identity,
     proto::{self, GossipMsg, Objects, SyncRequest, SyncResponse, Want},
     session::{PeerId, SessionId},
-    store::{self, ServedVault, SessionEntry, Shared, SharedState},
+    store::{self, ServedVault, SessionEntry, Shared},
     ticket::{SessionTicket, VaultTicket},
-    vault::{NameState, Push, PushReply, VaultEntry, VaultId, WatchMsg},
+    vault::{NameState, Permission, Push, PushReply, VaultEntry, VaultId, WatchMsg},
     version::{self, Outdated, VERSION_ALPN, VersionInfo, VersionServer},
 };
 use gantz_ca::{
@@ -53,7 +53,7 @@ use iroh_gossip::{
     net::Gossip,
     proto::TopicId,
 };
-use n0_future::{StreamExt, task::AbortOnDropHandle};
+use n0_future::{StreamExt, future::or, task::AbortOnDropHandle};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -126,7 +126,7 @@ pub enum Infra {
 const REQUEST_LIMIT: usize = 1024 * 1024;
 
 /// The read limit for a response. A snapshot carries whole graph histories.
-/// Also the limit for a push from a paired device, which carries history.
+/// A peer with write access may push that much history.
 const RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The first delay before a dropped vault link retries. It doubles per
@@ -289,8 +289,8 @@ pub enum Event {
         peer: PeerId,
         app: String,
     },
-    /// A paired device asks to move a name on a hosted vault. The
-    /// application decides, persists, then answers through `reply`.
+    /// A peer asks to move a name on a hosted vault. Recheck managed
+    /// grants before persisting the change and answering through `reply`.
     PushRequest {
         vault: VaultId,
         from: PeerId,
@@ -390,13 +390,13 @@ impl SyncServer {
     /// Serve one bi-stream. Most requests get one response. A watch holds
     /// the stream open, and a push waits on the application's decision.
     async fn serve_stream(self, remote: PeerId, mut send: SendStream, mut recv: RecvStream) {
-        let paired = self
+        let writer = self
             .shared
             .lock()
             .vaults
             .values()
-            .any(|v| v.entry.access.contains(&remote));
-        let limit = if paired {
+            .any(|v| v.entry.permission(remote).allows_write());
+        let limit = if writer {
             RESPONSE_LIMIT
         } else {
             REQUEST_LIMIT
@@ -466,7 +466,14 @@ impl SyncServer {
             if *proto != PROTO_VERSION {
                 return hello(*proto);
             }
-            let paired = !vault.entry.access.contains(&remote);
+            // Keep the grant check and device registration atomic with policy updates.
+            let grants = vault.entry.policy.grants();
+            let paired = match grants.permission(remote, vault.entry.access.contains(&remote)) {
+                Permission::Managed(..) => return hello(*proto),
+                Permission::Denied => return denied("access denied"),
+                Permission::Device => false,
+                Permission::Unknown => true,
+            };
             if paired {
                 if !pairing
                     .as_ref()
@@ -492,7 +499,7 @@ impl SyncServer {
             let _ = self.events.try_send(seen);
             return hello(*proto);
         }
-        if !vault.entry.access.contains(&remote) {
+        if !vault.entry.permission(remote).allows_read() {
             return denied("access denied");
         }
         match req {
@@ -508,39 +515,54 @@ impl SyncServer {
     /// under the same lock that applies updates, so no change is missed.
     async fn watch(&self, remote: PeerId, session: SessionId, mut send: SendStream) {
         let (tx, rx) = async_channel::unbounded();
-        let mut msg = {
+        let (policy, paired, mut msg) = {
             let mut state = self.shared.lock();
-            let Ok(vault) = paired_vault(&mut state, session, remote) else {
+            let Some(vault) = state.vaults.get_mut(&session) else {
                 return;
             };
+            if !vault.entry.permission(remote).allows_read() {
+                return;
+            }
             vault.watchers.push(tx);
             let store = &vault.entry.store;
             let heads = store.heads().map(|(n, ca)| (n.clone(), ca)).collect();
             let metas = store::metas(store);
-            WatchMsg::Heads { heads, metas }
+            let paired = vault.entry.access.contains(&remote);
+            (
+                vault.entry.policy.clone(),
+                paired,
+                WatchMsg::Heads { heads, metas },
+            )
         };
-        loop {
-            if write_frame(&mut send, &msg).await.is_err() {
-                return;
+        let stopped = send.stopped();
+        let closed = async {
+            let _ = stopped.await;
+        };
+        let stream = async {
+            while policy.grants().permission(remote, paired).allows_read() {
+                if write_frame(&mut send, &msg).await.is_err() {
+                    return;
+                }
+                let Ok(next) = rx.recv().await else {
+                    return;
+                };
+                msg = next;
             }
-            let stopped = send.stopped();
-            let next = async { rx.recv().await.ok() };
-            let stopped = async {
-                let _ = stopped.await;
-                None
-            };
-            let Some(next) = n0_future::future::or(next, stopped).await else {
-                let _ = send.finish();
-                return;
-            };
-            msg = next;
-        }
+        };
+        or(policy.revoked(remote, paired), or(closed, stream)).await;
+        let _ = send.finish();
     }
 
     /// Forward a push to the application and wait for its decision.
     async fn push(&self, remote: PeerId, session: SessionId, push: Push) -> SyncResponse {
-        if let Err(refusal) = paired_vault(&mut self.shared.lock(), session, remote) {
-            return refusal;
+        {
+            let state = self.shared.lock();
+            let Some(vault) = state.vaults.get(&session) else {
+                return denied("unknown vault");
+            };
+            if !vault.entry.permission(remote).allows_push(&push) {
+                return denied("access denied");
+            }
         }
         let (tx, rx) = async_channel::bounded(1);
         let request = Event::PushRequest {
@@ -1049,23 +1071,6 @@ fn bind_port(
     Ok(builder)
 }
 
-/// The hosted vault `session`, if `remote` is paired with it. Else the
-/// refusal to answer with.
-fn paired_vault(
-    state: &mut SharedState,
-    session: SessionId,
-    remote: PeerId,
-) -> Result<&mut ServedVault, SyncResponse> {
-    let vault = state
-        .vaults
-        .get_mut(&session)
-        .ok_or_else(|| denied("unknown vault"))?;
-    if !vault.entry.access.contains(&remote) {
-        return Err(denied("access denied"));
-    }
-    Ok(vault)
-}
-
 /// A refusal carrying its reason.
 fn denied(reason: &str) -> SyncResponse {
     SyncResponse::Denied {
@@ -1379,7 +1384,7 @@ async fn follow(
     let hello = SyncRequest::Hello {
         session: vault,
         proto: PROTO_VERSION,
-        pairing: Some(ticket.pairing),
+        pairing: (!ticket.is_locator()).then_some(ticket.pairing),
         app: ours.app.clone(),
     };
     match request(endpoint, conns, ticket.host.clone(), &hello)
@@ -1486,7 +1491,8 @@ async fn join_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vault::PairingSecret;
+    use crate::vault::{PairingSecret, VaultAccess, VaultGrant};
+    use n0_future::future::now_or_never;
     use std::collections::BTreeSet;
 
     #[test]
@@ -1511,6 +1517,7 @@ mod tests {
             entry: VaultEntry {
                 id: SessionId([1; 32]),
                 access: BTreeSet::new(),
+                policy: Default::default(),
                 pairing,
                 store: Default::default(),
             },
@@ -1525,6 +1532,106 @@ mod tests {
             proto,
             pairing: Some(pairing),
             app: "gantz 0.0.1".to_string(),
+        }
+    }
+
+    #[test]
+    fn managed_peers_never_pair_even_with_the_secret() {
+        let pairing = PairingSecret::generate();
+        let (server, mut vault, events) = server(pairing);
+        let policy = vault.entry.policy.clone();
+        let peer = PeerId([2; 32]);
+        let want = SyncRequest::Want {
+            session: vault.entry.id,
+            want: Want::default(),
+        };
+        let read = VaultGrant {
+            access: VaultAccess::Read,
+            expires: None,
+        };
+        let expired = VaultGrant {
+            expires: Some(0),
+            ..read
+        };
+        for (grant, allowed) in [(Some(read), true), (Some(expired), false), (None, false)] {
+            policy.set(peer, grant);
+            let hello = hello_with(PROTO_VERSION, pairing);
+            let response = server.respond_vault(&mut vault, peer, hello);
+            let fetch = server.respond_vault(&mut vault, peer, want.clone());
+            if allowed {
+                assert!(matches!(
+                    response,
+                    SyncResponse::Hello { accepted: true, .. }
+                ));
+                assert!(matches!(fetch, SyncResponse::Objects(_)));
+            } else {
+                assert!(matches!(response, SyncResponse::Denied { .. }));
+                assert!(matches!(fetch, SyncResponse::Denied { .. }));
+            }
+            assert!(vault.entry.access.is_empty());
+            assert!(events.is_empty());
+        }
+    }
+
+    #[test]
+    fn managed_grants_override_pairing_and_never_allow_deletion() {
+        let pairing = PairingSecret::generate();
+        let (server, mut vault, events) = server(pairing);
+        let id = vault.entry.id;
+        let policy = vault.entry.policy.clone();
+        let peer = PeerId([2; 32]);
+        let hello = hello_with(PROTO_VERSION, pairing);
+        server.respond_vault(&mut vault, peer, hello);
+        let write = VaultGrant {
+            access: VaultAccess::Write,
+            expires: None,
+        };
+        policy.set(peer, Some(write));
+        // A device event already queued when the grant arrived is stale.
+        let Event::DeviceSeen { peer, .. } = events.try_recv().unwrap() else {
+            panic!("expected a pairing");
+        };
+        assert!(policy.is_managed(peer));
+        let device = PeerId([3; 32]);
+        vault.entry.access.insert(device);
+        server.shared.lock().vaults.insert(id, vault);
+        let forwarded = |peer, push: &Push| {
+            let response = now_or_never(server.push(peer, id, push.clone()));
+            match (response, events.try_recv().ok()) {
+                (None, Some(Event::PushRequest { from, .. })) if from == peer => true,
+                (Some(SyncResponse::Denied { .. }), None) => false,
+                other => panic!("unexpected push result: {other:?}"),
+            }
+        };
+        let push = Push {
+            name: "jam".parse().unwrap(),
+            tip: Some(CommitAddr::from(ContentAddr::from([4; 32]))),
+            base: None,
+            objects: Objects::default(),
+            meta: None,
+        };
+        let delete = Push {
+            tip: None,
+            ..push.clone()
+        };
+        assert!(forwarded(device, &delete));
+        assert!(!policy.allows_push(device, &push));
+        assert!(forwarded(peer, &push));
+        assert!(policy.allows_push(peer, &push));
+        assert!(!forwarded(peer, &delete));
+        assert!(!policy.allows_push(peer, &delete));
+        let read = VaultGrant {
+            access: VaultAccess::Read,
+            ..write
+        };
+        let expired = VaultGrant {
+            expires: Some(0),
+            ..write
+        };
+        for grant in [Some(read), Some(expired), None] {
+            policy.set(peer, grant);
+            assert!(!forwarded(peer, &push));
+            assert!(!policy.allows_push(peer, &push));
         }
     }
 

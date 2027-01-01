@@ -74,7 +74,8 @@ pub use store::{SessionEntry, SessionRegistry};
 pub use ticket::{SessionTicket, VaultTicket};
 #[doc(inline)]
 pub use vault::{
-    MetaChange, NameState, PairingSecret, Push, PushReply, VaultEntry, VaultId, WatchMsg,
+    MetaChange, NameState, PairingSecret, Push, PushReply, VaultAccess, VaultEntry, VaultGrant,
+    VaultId, VaultPolicy, WatchMsg,
 };
 #[doc(inline)]
 pub use version::{Outdated, PROTO_MAX, PROTO_MIN, VERSION_ALPN, VersionInfo};

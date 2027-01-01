@@ -62,11 +62,18 @@ pub struct VaultLink {
     pub synced: Synced,
     /// Set when `synced` changes. The host clears it once persisted.
     pub synced_changed: bool,
+    mode: Mode,
     /// The vault's heads and metadata digests as last heard. Names sync only
     /// while the link is live, so only once the vault's heads arrived.
     remote: Synced,
     /// The work on each name between passes. A name has one piece at most.
     work: HashMap<ca::Name, Work>,
+}
+
+enum Mode {
+    Sync,
+    Pull,
+    PullName(ca::Name),
 }
 
 /// Heads and metadata digests per name.
@@ -87,8 +94,7 @@ pub enum VaultStatus {
     /// The link dropped or failed to open, for this reason. It retries by
     /// itself.
     Offline(String),
-    /// The vault refused this device, for this reason. That happens after
-    /// the device is revoked, and only a new ticket fixes it.
+    /// The vault refused this device. Check its grant or pair it again.
     Denied(String),
     /// The vault only speaks older sync protocols. Only an update of the
     /// vault fixes it.
@@ -157,6 +163,36 @@ impl Synced {
 }
 
 impl VaultLink {
+    /// Heads and metadata digests from the last watch update.
+    pub fn remote(&self) -> &Synced {
+        &self.remote
+    }
+
+    /// Before the first poll, limit this link to pulling one name and its
+    /// dependencies. This selects what to transfer, not what a peer may read.
+    pub fn follow_only(&mut self, name: ca::Name) {
+        self.mode = Mode::PullName(name);
+    }
+
+    fn follows(&self, name: &ca::Name) -> bool {
+        !self.local_only.contains(name)
+            && !matches!(&self.mode, Mode::PullName(target) if target != name)
+    }
+
+    /// Whether the last agreement covers every followed head and its metadata.
+    /// A local draft on a pull-only link can still differ from this snapshot.
+    pub fn is_current(&self) -> bool {
+        self.status == VaultStatus::Live
+            && self.failures.is_empty()
+            && self
+                .remote
+                .heads
+                .keys()
+                .chain(self.synced.heads.keys())
+                .filter(|n| self.follows(n))
+                .all(|n| self.remote.state(n) == self.synced.state(n))
+    }
+
     /// Record `state` as the vault's state of `name`.
     fn set_remote(&mut self, name: &ca::Name, state: NameState) {
         set(&mut self.remote.heads, name, state.head);
@@ -217,6 +253,9 @@ impl VaultLink {
 /// Link to the vault in `ticket`. The link opens in the background, and
 /// names start syncing once the vault's heads arrive.
 ///
+/// A locator never auto-pushes. It follows untouched names and leaves
+/// changed ones alone, even if the identity can push explicitly.
+///
 /// `synced` is the agreement persisted by an earlier run, empty on first
 /// pairing. `local_only` names never sync.
 pub fn link(
@@ -228,6 +267,11 @@ pub fn link(
 ) -> Result<VaultId, JoinError> {
     let id = ticket.vault;
     let vault = ticket.host_id();
+    let mode = if ticket.is_locator() {
+        Mode::Pull
+    } else {
+        Mode::Sync
+    };
     handle
         .cmds
         .try_send(Command::Link(ticket))
@@ -241,6 +285,7 @@ pub fn link(
         local_only,
         synced,
         synced_changed: false,
+        mode,
         remote: Synced::default(),
         work: HashMap::new(),
     });
@@ -317,7 +362,16 @@ pub(crate) fn handle_event(
             reset(link, VaultStatus::Denied(reason));
         }
         Event::Objects { want, objects, .. } => match meta_fetch(link, &want) {
-            Some(name) => feed_meta(link, registry, &name, objects),
+            Some(name) => {
+                // An edit may have arrived while the metadata was in flight.
+                if !matches!(link.mode, Mode::Sync)
+                    && store::name_state(registry, &name) != link.synced.state(&name)
+                {
+                    link.work.remove(&name);
+                } else {
+                    feed_meta(link, registry, &name, objects);
+                }
+            }
             None => feed(link, registry, handle, open, want, objects),
         },
         // A failure holds its name, which ends the fetch.
@@ -373,10 +427,19 @@ pub(crate) fn sync(
         .map(|(n, _)| n)
         .chain(link.synced.heads.keys())
         .chain(remote.heads.keys())
-        .filter(|n| !link.local_only.contains(*n))
+        .filter(|n| link.follows(n))
         .filter(|n| {
             let synced = link.synced.state(n);
-            store::name_state(registry, n) != synced || remote.state(n) != synced
+            let local = store::name_state(registry, n);
+            if !matches!(link.mode, Mode::Sync) {
+                let target = remote.state(n);
+                // An open view can have applied its reset since the last poll.
+                target != synced
+                    && (local.head == synced.head || local.head == target.head)
+                    && (local.meta == synced.meta || local.meta == target.meta)
+            } else {
+                local != synced || remote.state(n) != synced
+            }
         })
         .cloned()
         .collect();
@@ -580,7 +643,7 @@ fn sync_meta(link: &mut VaultLink, cx: &mut Cx<'_>, name: &ca::Name) {
     let synced = link.synced.metas.get(name).copied();
     if local == remote {
         link.set_synced_meta(name, local);
-    } else if remote == synced {
+    } else if remote == synced && matches!(link.mode, Mode::Sync) {
         push_meta(link, cx, name, head, remote);
     } else {
         fetch_meta(link, cx, name);
@@ -793,6 +856,15 @@ pub fn serve_push(registry: &mut ca::Registry, vault: VaultId, push: Push) -> Pu
         return PushOutcome::Invalid(format!("metadata for '{name}' holds other entries"));
     }
     let decoded = inbound::decode(objects);
+    // Only the explicit tip and metadata have a checked base. A closure
+    // carries sections keyed by graph or commit, never by name.
+    if decoded
+        .sections
+        .iter()
+        .any(|e| e.id == ca::HEADS_ID || !matches!(e.key, ca::Key::Graph(_) | ca::Key::Commit(_)))
+    {
+        return PushOutcome::Invalid(format!("unexpected section in the closure of '{name}'"));
+    }
     let mut staged = ca::sync::Staged::new();
     match inbound::advance(registry, &mut staged, tip, &decoded) {
         Err(e) => return PushOutcome::Invalid(format!("push of '{name}' {e}")),

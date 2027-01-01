@@ -22,6 +22,7 @@ n0-future.workspace = true
 postcard.workspace = true
 ron.workspace = true
 serde.workspace = true
+tokio = { version = "1.44", default-features = false, features = ["sync"] }
 url.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
