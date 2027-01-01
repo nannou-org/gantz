@@ -52,6 +52,7 @@ use std::thread::JoinHandle;
 use tracing::{info, warn};
 
 mod admin;
+mod client;
 
 #[derive(Args)]
 pub struct VaultArgs {
@@ -99,6 +100,8 @@ pub enum VaultCommand {
     /// To unpair a device, stop the vault first. Unpairing also rotates
     /// the pairing secret and invalidates old link tickets.
     Revoke(RevokeArgs),
+    /// Connect to a vault with a managed peer identity.
+    Client(client::Args),
 }
 
 #[derive(Args)]
@@ -625,6 +628,7 @@ pub fn run(args: VaultArgs, conf: &Conf) -> i32 {
         VaultCommand::Revoke(args) => {
             vault_dir(&args.dir, conf).and_then(|path| revoke(&path, args.peer))
         }
+        VaultCommand::Client(args) => client::run(args, conf),
     };
     match result {
         Ok(()) => 0,

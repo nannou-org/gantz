@@ -37,6 +37,74 @@
 //!
 //! To add its own subcommands, an app puts `#[command(flatten)]` on a
 //! [`Command`] variant of its own `clap::Subcommand` enum.
+//!
+//! # Vault access
+//!
+//! A vault keeps named graphs in sync between devices. Start one with `gantz
+//! vault serve`. For a personal device, run `gantz vault ticket` on the host
+//! and paste the ticket into the app. Keep the pairing ticket private. It
+//! can enrol more devices with full two-way sync.
+//!
+//! For a script or another client, grant access to its public key instead.
+//! On the client, create an identity and send just the printed ID to the
+//! vault operator:
+//!
+//! ```sh
+//! gantz vault client --identity client.key id
+//! ```
+//!
+//! On the host, as the vault user, grant read access and send the client
+//! `vault.addr`. This locator includes address hints but no pairing secret.
+//! With the NixOS service, use `sudo gantz-vault` in place of `gantz vault`
+//! for these administrative commands.
+//!
+//! ```sh
+//! gantz vault grant "$id" read
+//! gantz vault locator > vault.addr
+//! gantz vault grants
+//! ```
+//!
+//! A reader can see all names and fetch their histories and assets. Check
+//! out one graph and its dependencies as editable text:
+//!
+//! ```sh
+//! client() { gantz vault client --identity client.key --locator vault.addr "$@"; }
+//! client list
+//! client checkout jam > jam.gantz
+//! ```
+//!
+//! Add `--direct` to the client options before the subcommand if the
+//! vault is directly reachable and you want to skip relays and discovery.
+//! A locator never publishes local edits automatically. The vault checks the
+//! permission of the authenticated peer on each request.
+//!
+//! To allow publishing, replace the grant on the host with `gantz vault
+//! grant "$id" write`. Either grant accepts `--until` with an expiry in
+//! Unix seconds. A writer can create or update any name, including its
+//! description, but cannot delete names or administer access. Treat write
+//! access as permission to share executable code with every linked device.
+//!
+//! ```sh
+//! # Use the full revision from the list taken before checkout.
+//! client push jam --base "$revision" < jam.gantz
+//! # Or publish a new name defined in the file.
+//! client push variation --base new < variation.gantz
+//! ```
+//!
+//! A push moves only the requested name. Include any new dependencies in the
+//! file. If a graph pins two versions under one name, checkout cannot express
+//! both in a named file. You can still push a replacement. Define the
+//! dependency in the file if you still refer to it by that name.
+//!
+//! A stale revision means the graph or its metadata changed. Check out
+//! the latest version to a separate file and reconcile the edits before
+//! pushing again. The client transfers data without evaluating it. Run
+//! `gantz check` or `gantz run` only where you trust the code to run.
+//!
+//! Use `gantz vault revoke "$id"` to withdraw a managed grant even when the
+//! vault is stopped. Revocation and expiry close open watches. Clients keep
+//! any data they already downloaded. For paired devices, use `gantz vault
+//! devices` and `gantz vault revoke` with the vault stopped.
 
 use clap::Subcommand;
 pub use cmd::Output;
