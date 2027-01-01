@@ -53,6 +53,27 @@
         out = machine.fail(f"sudo -u alice {gantz} vault ticket --dir /var/lib/gantz-vault 2>&1")
         assert "Only the user that runs the vault" in out, out
 
+    with subtest("change a managed grant without restarting the vault"):
+        machine.succeed("test \"$(stat -c '%U %a' /var/lib/gantz-vault/admin.sock)\" = 'gantz-vault 600'")
+        machine.fail(f"sudo -u alice {gantz} vault grants --dir /var/lib/gantz-vault")
+        client = f"sudo -u alice {gantz} vault client --direct --identity /home/alice/key --locator /tmp/locator"
+        peer = machine.succeed(f"{client} id").strip()
+        locator = machine.succeed("gantz-vault locator").strip()
+        assert locator != ticket
+        machine.succeed(f"echo {locator} >/tmp/locator")
+        machine.fail(f"{client} list")
+        machine.succeed(f"gantz-vault grant {peer} read")
+        machine.succeed(f"{client} list")
+        create = f"echo '(graph jam (bang0 bang))' | {client} push jam --base new"
+        machine.fail(create)
+        machine.succeed(f"gantz-vault grant {peer} write")
+        rev = machine.succeed(create).strip()
+        assert machine.succeed(f"{client} list").strip() == f"jam\t{rev}"
+        assert "(graph jam" in machine.succeed(f"{client} checkout jam")
+        machine.fail(create)
+        machine.succeed(f"gantz-vault revoke {peer}")
+        machine.fail(f"{client} list")
+
     with subtest("the ticket is never logged or left on disk"):
         machine.fail("journalctl -u gantz-vault | grep -q gantzvault")
         machine.succeed("test ! -e /var/lib/gantz-vault/ticket")
@@ -66,6 +87,7 @@
         assert machine.succeed("systemctl show -P Result gantz-vault").strip() == "success"
         machine.wait_until_succeeds("journalctl -u gantz-vault | grep -q 'INFO stopped'")
         machine.succeed("test ! -e /var/lib/gantz-vault/ticket.sock")
+        machine.succeed("test ! -e /var/lib/gantz-vault/admin.sock")
         out = machine.fail("gantz-vault ticket 2>&1")
         assert "not running" in out, out
         assert machine.succeed("gantz-vault devices").strip() == "No paired devices."
