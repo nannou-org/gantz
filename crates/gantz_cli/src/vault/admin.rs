@@ -130,9 +130,7 @@ impl Server {
             Err(e) => Err(e),
             Ok(Action::Answer(text)) => Ok(text),
             Ok(Action::Set(peer, grant)) => {
-                self.grants.insert(peer, grant);
-                if let Err(e) = checked(&mut dir.store, |s| gantz_store::save(s, KEY, &self.grants))
-                {
+                if let Err(e) = store_grant(dir, &mut self.grants, peer, grant) {
                     let _ = reply.send(Err(e.clone()));
                     return Err(e);
                 }
@@ -228,6 +226,24 @@ impl Wake for Notify {
         // One pending notification covers both queues.
         let _ = self.0.try_send(());
     }
+}
+
+pub(super) fn store_grant(
+    dir: &mut Dir,
+    grants: &mut Grants,
+    peer: PeerId,
+    grant: Option<VaultGrant>,
+) -> Result<(), String> {
+    grants.insert(peer, grant);
+    checked(&mut dir.store, |s| gantz_store::save(s, KEY, grants))?;
+    let id = peer.to_hex();
+    match grant {
+        Some(grant) => {
+            tracing::info!(access = ?grant.access, expires = ?grant.expires, "granted vault access to {id}")
+        }
+        None => tracing::info!("revoked vault access for {id}"),
+    }
+    Ok(())
 }
 
 pub(super) fn load(dir: &Dir, config: Option<&Config>) -> Result<Grants, String> {

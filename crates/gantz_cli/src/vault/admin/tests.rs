@@ -125,6 +125,56 @@ fn the_admin_socket_wakes_an_idle_vault_and_persists_the_policy() {
 }
 
 #[test]
+fn offline_revocation_preserves_other_grants_and_only_unpairing_rotates_the_secret() {
+    let path = temp_dir();
+    let mut dir = Dir::create(&path).unwrap();
+    let writer = PeerId([1; 32]);
+    let reader = PeerId([2; 32]);
+    let device = PeerId([3; 32]);
+    let config = Config {
+        id: SessionId::generate(),
+        pairing: PairingSecret::generate(),
+        devices: BTreeMap::from([(device, paired())]),
+    };
+    let grant = |access| {
+        Some(VaultGrant {
+            access,
+            expires: None,
+        })
+    };
+    let grants = Grants::from([
+        (writer, grant(VaultAccess::Write)),
+        (reader, grant(VaultAccess::Read)),
+    ]);
+    checked(&mut dir.store, |s| {
+        gantz_store::save(s, CONFIG_KEY, &config);
+        gantz_store::save(s, KEY, &grants);
+    })
+    .unwrap();
+    drop(dir);
+
+    crate::vault::revoke(&path, writer).unwrap();
+    assert!(crate::vault::revoke(&path, writer).is_err());
+    let dir = Dir::open(&path).unwrap();
+    let kept = load_config(&dir).unwrap().unwrap();
+    assert!(kept.pairing.matches(&config.pairing));
+    assert!(kept.devices.contains_key(&device));
+    let saved = load(&dir, Some(&kept)).unwrap();
+    assert_eq!(saved[&writer], None);
+    assert_eq!(saved[&reader], grants[&reader]);
+    drop(dir);
+
+    crate::vault::revoke(&path, device).unwrap();
+    let dir = Dir::open(&path).unwrap();
+    let unpaired = load_config(&dir).unwrap().unwrap();
+    assert!(!unpaired.pairing.matches(&config.pairing));
+    assert!(unpaired.devices.is_empty());
+    assert_eq!(load(&dir, Some(&unpaired)).unwrap(), saved);
+    drop(dir);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn unreadable_grants_do_not_become_an_empty_policy() {
     let path = temp_dir();
     let mut dir = Dir::create(&path).unwrap();

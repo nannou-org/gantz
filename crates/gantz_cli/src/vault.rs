@@ -94,7 +94,7 @@ pub enum VaultCommand {
     Grants(DirArgs),
     /// List the paired devices while the vault is stopped.
     Devices(DirArgs),
-    /// Revoke a managed grant on the running vault.
+    /// Revoke a managed grant whether the vault is running or stopped.
     ///
     /// To unpair a device, stop the vault first. Unpairing also rotates
     /// the pairing secret and invalidates old link tickets.
@@ -622,7 +622,9 @@ pub fn run(args: VaultArgs, conf: &Conf) -> i32 {
         }
         VaultCommand::Grants(dir) => admin::run(dir, conf, "grants"),
         VaultCommand::Devices(args) => devices(args, conf),
-        VaultCommand::Revoke(args) => revoke(args, conf),
+        VaultCommand::Revoke(args) => {
+            vault_dir(&args.dir, conf).and_then(|path| revoke(&path, args.peer))
+        }
     };
     match result {
         Ok(()) => 0,
@@ -669,20 +671,23 @@ fn devices(args: DirArgs, conf: &Conf) -> Result<(), String> {
     Ok(())
 }
 
-/// Revoke a managed grant live or unpair a device offline.
-fn revoke(args: RevokeArgs, conf: &Conf) -> Result<(), String> {
-    let peer = args.peer.to_hex();
-    let path = vault_dir(&args.dir, conf)?;
-    if let Some(reply) = admin::request(&path, &format!("revoke {peer}"))? {
+/// Only unpairing a device needs a stopped vault and a new pairing secret.
+fn revoke(path: &Path, id: PeerId) -> Result<(), String> {
+    let peer = id.to_hex();
+    if let Some(reply) = admin::request(path, &format!("revoke {peer}"))? {
         println!("{reply}");
         return Ok(());
     }
-    let mut dir = Dir::open(&path)?;
+    let mut dir = Dir::open(path)?;
     let mut config = load_config(&dir)?.ok_or_else(|| no_vault(&dir))?;
-    if config.devices.remove(&args.peer).is_none() {
-        return Err(format!(
-            "{peer} is not a paired device. Revoke managed grants while the vault is running"
-        ));
+    let mut grants = admin::load(&dir, Some(&config))?;
+    if matches!(grants.get(&id), Some(Some(_))) {
+        admin::store_grant(&mut dir, &mut grants, id, None)?;
+        println!("Revoked {peer}.");
+        return Ok(());
+    }
+    if config.devices.remove(&id).is_none() {
+        return Err(format!("{peer} has no grant and is not a paired device"));
     }
     config.pairing = PairingSecret::generate();
     checked(&mut dir.store, |s| {
