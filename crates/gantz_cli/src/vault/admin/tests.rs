@@ -23,6 +23,17 @@ fn paired() -> Device {
 }
 
 #[test]
+fn admin_reads_report_expired_deadlines_and_socket_timeouts_alike() {
+    let (mut stream, _idle) = UnixStream::pair().unwrap();
+    for timeout in [Duration::ZERO, Duration::from_millis(10)] {
+        assert_eq!(
+            read(&mut stream, 128, timeout).unwrap_err(),
+            "vault admin timeout"
+        );
+    }
+}
+
+#[test]
 fn the_admin_socket_wakes_an_idle_vault_and_persists_the_policy() {
     let path = temp_dir();
     let socket = path.join(SOCKET);

@@ -301,11 +301,19 @@ fn read(stream: &mut UnixStream, limit: usize, timeout: Duration) -> Result<Stri
     loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
             .ok_or("vault admin timeout")?;
         stream
             .set_read_timeout(Some(remaining))
             .map_err(|e| e.to_string())?;
-        let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err("vault admin timeout".into());
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         if n == 0 {
             return String::from_utf8(bytes).map_err(|_| "invalid vault admin text".into());
         }
