@@ -73,12 +73,15 @@ pub fn run(args: Args, conf: &Conf) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
         Action::Push { name, base } => {
-            let (handle, link, registry) = fetch(&args, conf, identity, Some(name))?;
             let mut bytes = Vec::new();
             io::stdin()
                 .lock()
                 .read_to_end(&mut bytes)
                 .map_err(|e| format!("stdin: {e}"))?;
+            if bytes.trim_ascii().is_empty() {
+                return Err("stdin: expected a .gantz file".into());
+            }
+            let (handle, link, registry) = fetch(&args, conf, identity, Some(name))?;
             let renames = gantz_edit::base::renames(&conf.base_sources);
             let bases = headless::load_sources(
                 &headless::base_sources(conf),
@@ -387,26 +390,23 @@ fn send_push(handle: &Handle, vault: VaultId, push: Push) -> Result<NameState, S
         .map_err(|_| "the collab runtime stopped")?;
     wait(handle, || {
         while let Ok(event) = handle.events.try_recv() {
-            match event {
-                Event::Pushed {
-                    vault: id,
-                    name,
-                    tip,
-                    result,
-                } if id == vault && name == target && tip == expected.head => {
-                    let state = result?;
-                    if state != expected {
-                        return Err(stale(&name, state));
-                    }
-                    return Ok(Some(state));
+            // The watch and the push use separate streams. Only the reply
+            // to this push tells us whether the vault accepted it.
+            if let Event::Pushed {
+                vault: id,
+                name,
+                tip,
+                result,
+            } = event
+                && id == vault
+                && name == target
+                && tip == expected.head
+            {
+                let state = result?;
+                if state != expected {
+                    return Err(stale(&name, state));
                 }
-                Event::LinkDown { error, .. } => {
-                    return Err(format!("lost the vault link: {error}"));
-                }
-                Event::LinkDenied { reason, .. } => {
-                    return Err(format!("vault access denied: {reason}"));
-                }
-                _ => (),
+                return Ok(Some(state));
             }
         }
         Ok(None)
@@ -508,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_reply_never_retries() {
+    fn push_waits_for_its_own_reply_and_never_retries() {
         let vault = SessionId::generate();
         let name = ca::Name::root("root");
         let push = prepare_push(
@@ -524,21 +524,44 @@ mod tests {
         let (cmds, sent) = async_channel::unbounded();
         let (replies, events) = async_channel::unbounded();
         let handle = Handle { cmds, events };
-        replies
-            .try_send(Event::Pushed {
-                vault,
-                name,
-                tip: push.tip,
-                result: Ok(NameState::default()),
-            })
-            .unwrap();
-        assert!(
-            send_push(&handle, vault, push)
-                .unwrap_err()
-                .contains("stale")
-        );
-        assert!(matches!(sent.try_recv(), Ok(Command::Push { .. })));
-        assert!(sent.is_empty());
+        let accepted = NameState {
+            head: push.tip,
+            meta: None,
+        };
+        for result in [
+            Ok(accepted),
+            Ok(NameState::default()),
+            Err("push denied".into()),
+        ] {
+            replies
+                .try_send(Event::LinkDown {
+                    vault,
+                    error: "watch closed".into(),
+                })
+                .unwrap();
+            replies
+                .try_send(Event::LinkDenied {
+                    vault,
+                    reason: "watch denied".into(),
+                })
+                .unwrap();
+            replies
+                .try_send(Event::Pushed {
+                    vault,
+                    name: name.clone(),
+                    tip: push.tip,
+                    result: result.clone(),
+                })
+                .unwrap();
+            let outcome = send_push(&handle, vault, push.clone());
+            match result {
+                Ok(state) if state == accepted => assert_eq!(outcome, Ok(accepted)),
+                Ok(_) => assert!(outcome.unwrap_err().contains("stale")),
+                Err(e) => assert_eq!(outcome, Err(e)),
+            }
+            assert!(matches!(sent.try_recv(), Ok(Command::Push { .. })));
+            assert!(sent.is_empty());
+        }
     }
 
     #[test]
