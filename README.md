@@ -173,15 +173,19 @@ client push variation --base new < variation.gantz
 ```
 
 A push moves only the requested name. Include any new dependencies in the
-file. A stale revision means the graph or its metadata changed. Check out
+file. If a graph pins two versions under one name, checkout cannot express
+both in a named file. You can still push a replacement. Define the
+dependency in the file if you still refer to it by that name.
+
+A stale revision means the graph or its metadata changed. Check out
 the latest version to a separate file and reconcile the edits before
 pushing again. The client transfers data without evaluating it. Run
 `gantz check` or `gantz run` only where you trust the code to run.
 
-Use `gantz vault revoke "$id"` to withdraw a managed grant while the vault
-runs. Revocation and expiry close open watches. Already downloaded data
-stays on the client. Paired devices still use `gantz vault devices` and
-`gantz vault revoke` with the vault stopped.
+Use `gantz vault revoke "$id"` to withdraw a managed grant even when the
+vault is stopped. Revocation and expiry close open watches. Clients keep
+any data they already downloaded. For paired devices, use `gantz vault
+devices` and `gantz vault revoke` with the vault stopped.
 
 ### Graph GUIs
 

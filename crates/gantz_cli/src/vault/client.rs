@@ -10,6 +10,7 @@ use gantz_collab::{
 };
 use gantz_collab_sync::{self as sync, OpenHeads, Sessions, Synced, VaultStatus};
 use gantz_edit::{codec::DataCodec, export, section};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -264,27 +265,41 @@ fn print_list(remote: &Synced, mut out: impl Write) -> io::Result<()> {
     Ok(())
 }
 
-/// Follow the graph addresses stored in the snapshot. A reference may pin
-/// an older graph or point to a name the vault no longer holds.
-fn snapshot(registry: &ca::Registry, name: &ca::Name) -> Result<ca::Registry, String> {
+/// Follow the stored graph addresses, including old pins. A name with
+/// several addresses has no unambiguous default for a reference by name.
+fn pins(
+    registry: &ca::Registry,
+    name: &ca::Name,
+) -> Result<BTreeMap<ca::Name, Option<ca::GraphAddr>>, String> {
     let root = registry
         .named_commit(name)
         .ok_or_else(|| format!("no graph named `{name}`"))?;
-    let mut snapshot = ca::Registry::default();
+    let mut pins = BTreeMap::new();
+    let mut visited = HashSet::new();
     let mut pending = vec![(name.clone(), root.graph)];
     while let Some((name, addr)) = pending.pop() {
-        if let Some(commit) = snapshot.named_commit(&name) {
-            if commit.graph != addr {
-                return Err(format!(
-                    "cannot export two versions of `{name}` under one name"
-                ));
-            }
-            continue;
+        let pin = pins.entry(name.clone()).or_insert(Some(addr));
+        if *pin != Some(addr) {
+            *pin = None;
         }
+        if visited.insert(addr) {
+            let graph = registry
+                .graph(&addr)
+                .ok_or_else(|| format!("missing graph for `{name}`"))?;
+            pending.extend(gantz_edit::resync::named_refs(graph).map(|(n, ga, _)| (n, ga)));
+        }
+    }
+    Ok(pins)
+}
+
+fn snapshot(registry: &ca::Registry, name: &ca::Name) -> Result<ca::Registry, String> {
+    let mut snapshot = ca::Registry::default();
+    for (name, addr) in pins(registry, name)? {
+        let addr =
+            addr.ok_or_else(|| format!("cannot export two versions of `{name}` under one name"))?;
         let graph = registry
             .graph(&addr)
             .ok_or_else(|| format!("missing graph for `{name}`"))?;
-        pending.extend(gantz_edit::resync::named_refs(graph).map(|(n, ga, _)| (n, ga)));
         let tip = snapshot.commit_graph_to_name(Duration::ZERO, addr, || graph.clone(), &name);
         if registry
             .named_commit(&name)
@@ -309,7 +324,7 @@ fn prepare_push(
     name: &ca::Name,
     base: &str,
     bytes: &[u8],
-    mut bases: ca::Registry,
+    bases: ca::Registry,
     renames: &[(ca::Name, ca::Name)],
     codec: &DataCodec,
 ) -> Result<Push, String> {
@@ -317,14 +332,22 @@ fn prepare_push(
     if revision(state) != base {
         return Err(stale(name, state));
     }
-    if state.head.is_some() {
-        bases.merge(snapshot(&registry, name)?);
-    }
     let timestamp = registry
         .named_commit(name)
         .map_or_else(now, |c| ca::sync::monotonic_timestamp(now(), c.timestamp));
     let names = bases.heads().map(|(n, head)| (n.clone(), head)).collect();
-    let seed = gantz_edit::base::seed_graph_addrs(&names, renames, &bases);
+    let mut seed = gantz_edit::base::seed_graph_addrs(&names, renames, &bases);
+    if state.head.is_some() {
+        for (dependency, pin) in pins(&registry, name)? {
+            let key = dependency.to_string();
+            if let Some(addr) = pin {
+                seed.insert(key, addr);
+            } else {
+                // Even a base graph or an alias would silently pick a version.
+                seed.remove(&key);
+            }
+        }
+    }
     let parsed = export::parse_export_seeded_at(bytes, timestamp, &seed, codec)
         .map_err(|e| crate::cmd::parse_diagnostic("stdin", &e))?;
     let source = parsed
@@ -472,6 +495,58 @@ mod tests {
             reg.named_commit(&name).unwrap().graph
         );
         assert!(restored.head(&ca::Name::root("other")).is_none());
+    }
+
+    #[test]
+    fn a_push_can_replace_conflicting_pins_but_must_not_guess_between_them() {
+        let mut registry = parse(b"(graph left (a (ref tone))) (graph tone (n (expr 1)))");
+        let left = registry
+            .named_commit(&ca::Name::root("left"))
+            .unwrap()
+            .graph;
+        let root = ca::Name::root("root");
+        registry.merge(
+            export::parse_export_seeded_at(
+                b"(graph root (a (ref left)) (b (ref tone))) (graph tone (n (expr 2)))",
+                Duration::ZERO,
+                &BTreeMap::from([("left".into(), left)]),
+                codec().data(),
+            )
+            .unwrap(),
+        );
+        assert!(
+            snapshot(&registry, &root)
+                .err()
+                .unwrap()
+                .contains("two versions of `tone`")
+        );
+        let base = revision(store::name_state(&registry, &root));
+        let prepare = |bytes: &[u8]| {
+            prepare_push(
+                registry.clone(),
+                &root,
+                &base,
+                bytes,
+                parse(b"(graph tone (n (expr 3)))"),
+                &[],
+                codec().data(),
+            )
+        };
+        let err = prepare(b"(graph root (a (ref tone)))").unwrap_err();
+        assert!(err.contains("missing dependency `tone`"), "{err}");
+        let kept = prepare(b"(graph root (a (ref left)))").unwrap();
+        assert!(kept.tip.is_some());
+        let src = b"(graph root (a (ref tone))) (graph tone (n (expr 4)))";
+        let replacement = prepare(src).unwrap();
+        assert!(matches!(
+            sync::serve_push(&mut registry, SessionId::generate(), replacement),
+            sync::PushOutcome::Accepted(_)
+        ));
+        let after = snapshot(&registry, &root).unwrap();
+        assert_eq!(
+            after.named_commit(&root).unwrap().graph,
+            parse(src).named_commit(&root).unwrap().graph
+        );
     }
 
     #[test]
